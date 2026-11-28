@@ -26,9 +26,9 @@ Minimal single-folder admin portal & API backend to manage MoveBack device subsc
 ## Deploying to Render (Frontend + Backend Together)
 
 1. Create a free database on **MongoDB Atlas** and copy your `MONGODB_URI`.
-2. Push `admin-portal/` to GitHub and create a **Web Service** on **Render** with Root Directory `admin-portal`.
+2. Create a **Web Service** on **Render** connected to this repository. Leave Root Directory blank.
 3. Build Command: `npm install && npm run build` — Start Command: `npm start`.
-4. Add Environment Variables: `MONGODB_URI` (and optionally `ADMIN_PASSWORD`).
+4. Add Environment Variables: `MONGODB_URI`, `ADMIN_TOKEN_SECRET`, and optionally `ADMIN_PASSWORD`.
 5. Use your Render HTTPS URL (e.g. `https://moveback-admin.onrender.com`) in the MoveBack Android app under **Change URL**.
 # moveback
 # moveback
