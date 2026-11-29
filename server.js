@@ -77,6 +77,7 @@ const apkReleaseSchema = new mongoose.Schema(
     sizeBytes: { type: Number, default: 0 },
     gridFsFileId: { type: mongoose.Schema.Types.ObjectId, default: null },
     externalUrl: { type: String, default: "", trim: true, maxlength: 1000 },
+    githubRepo: { type: String, default: "", trim: true, maxlength: 200 },
   },
   { timestamps: true }
 );
@@ -744,9 +745,24 @@ function serializeApkRelease(doc) {
     filename: doc.filename || "MoveBack-latest.apk",
     sizeBytes: doc.sizeBytes || 0,
     externalUrl: doc.mode === "url" ? doc.externalUrl : "",
+    githubRepo: doc.githubRepo || "",
     downloadUrl: "/api/public/apk/download",
     updatedAt: doc.updatedAt,
   };
+}
+
+function parseGitHubRepo(rawInput) {
+  const cleaned = cleanStr(rawInput, 200)
+    .replace(/^https?:\/\/github\.com\//i, "")
+    .replace(/\.git$/i, "")
+    .replace(/^\/+|\/+$/g, "");
+  const parts = cleaned.split("/").filter(Boolean);
+  if (parts.length < 2) return "";
+  const owner = parts[0];
+  const repo = parts[1];
+  const safePart = /^[a-zA-Z0-9._-]{1,80}$/;
+  if (!safePart.test(owner) || !safePart.test(repo)) return "";
+  return `${owner}/${repo}`;
 }
 
 async function deleteGridFsFileQuietly(fileId) {
@@ -946,6 +962,73 @@ app.post("/api/admin/apk/link", requireAdminAuth, async (req, res) => {
     return res.json({ release: serializeApkRelease(updated) });
   } catch {
     return res.status(500).json({ error: "Failed to save external APK link." });
+  }
+});
+
+app.post("/api/admin/apk/github-sync", requireAdminAuth, async (req, res) => {
+  try {
+    const repo = parseGitHubRepo(req.body?.repo);
+    if (!repo) {
+      return res.status(400).json({ error: "Enter a valid GitHub repo (e.g. username/moveback)." });
+    }
+
+    const ghRes = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
+      headers: {
+        Accept: "application/vnd.github+json",
+        "User-Agent": "MoveBack-Admin-Portal",
+      },
+    });
+    const ghData = await ghRes.json().catch(() => ({}));
+    if (!ghRes.ok) {
+      const msg =
+        ghRes.status === 404
+          ? "No published GitHub Release found yet. Create a Release with a .apk file first (or make sure the repo is public)."
+          : ghData?.message || `GitHub API returned HTTP ${ghRes.status}`;
+      return res.status(400).json({ error: msg });
+    }
+
+    const assets = Array.isArray(ghData.assets) ? ghData.assets : [];
+    const apkAsset =
+      assets.find((a) => String(a?.name || "").toLowerCase() === "moveback.apk") ||
+      assets.find((a) => String(a?.name || "").toLowerCase().endsWith(".apk"));
+
+    if (!apkAsset || !isValidHttpUrl(apkAsset.browser_download_url)) {
+      return res.status(400).json({
+        error: `Latest release (${ghData.tag_name || "unknown"}) does not have an attached .apk file.`,
+      });
+    }
+
+    const version = cleanStr(String(ghData.tag_name || "1.0.0").replace(/^v/i, ""), 40) || "1.0.0";
+    const notes = cleanStr(req.body?.notes, 500) || cleanStr(ghData.body, 500);
+    const filename = sanitizeApkFilename(apkAsset.name || "MoveBack.apk");
+    const sizeBytes = Number(apkAsset.size || 0);
+
+    const existing = await ApkRelease.findOne({ key: "latest" });
+    const oldFileId = existing?.gridFsFileId;
+
+    const updated = await ApkRelease.findOneAndUpdate(
+      { key: "latest" },
+      {
+        key: "latest",
+        mode: "url",
+        version,
+        notes,
+        filename,
+        sizeBytes,
+        gridFsFileId: null,
+        externalUrl: apkAsset.browser_download_url,
+        githubRepo: repo,
+      },
+      { upsert: true, new: true }
+    );
+
+    if (oldFileId) {
+      await deleteGridFsFileQuietly(oldFileId);
+    }
+
+    return res.json({ release: serializeApkRelease(updated) });
+  } catch {
+    return res.status(500).json({ error: "Failed to sync release from GitHub." });
   }
 });
 

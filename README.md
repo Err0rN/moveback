@@ -33,4 +33,10 @@ Minimal single-folder admin portal & API backend to manage MoveBack device subsc
    - `SMTP_PORT=465`
    - `SMTP_USER=yourgmail@gmail.com`
    - `SMTP_PASS=<16-char Google App Password>`
-5. Use your Render HTTPS URL (e.g. `https://moveback-admin.onrender.com`) in the MoveBack Android app under **Change URL**.
+5. Use your Render HTTPS URL (e.g. `https://moveback.onrender.com`) in the MoveBack Android app under **Change URL**.
+
+## Hosting MoveBack APK via GitHub Releases
+
+1. Push the full project to GitHub (make sure the repo is public for public APK downloads).
+2. In GitHub, open **Actions → Build & Release MoveBack APK → Run workflow** (enter version e.g. `v1.0.1`) to auto-build and publish `MoveBack.apk` as a GitHub Release.
+3. Open **Admin Dashboard → MoveBack APK Release → GitHub Releases**, enter `username/repo`, and click **Sync Latest GitHub Release**. The public home page download button updates automatically.

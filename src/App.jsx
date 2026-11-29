@@ -64,12 +64,13 @@ export default function App() {
   const [portalSettings, setPortalSettings] = useState({ autoEmailOnPaid: false, autoApproveOnRequest: false });
   const [settingsSaving, setSettingsSaving] = useState(false);
 
-  // Admin APK upload/link state
-  const [apkMode, setApkMode] = useState("upload");
+  // Admin APK upload/link/github state
+  const [apkMode, setApkMode] = useState("github");
   const [apkFile, setApkFile] = useState(null);
   const [apkVersion, setApkVersion] = useState("1.0.0");
   const [apkNotes, setApkNotes] = useState("");
   const [apkExternalUrl, setApkExternalUrl] = useState("");
+  const [githubRepo, setGithubRepo] = useState("");
   const [apkUploading, setApkUploading] = useState(false);
   const [apkProgress, setApkProgress] = useState(0);
   const [apkMsg, setApkMsg] = useState("");
@@ -91,7 +92,10 @@ export default function App() {
     try {
       const res = await fetch("/api/public/apk");
       const data = await parseApiResponse(res);
-      if (res.ok) setApkInfo(data);
+      if (res.ok) {
+        setApkInfo(data);
+        if (data.githubRepo) setGithubRepo(data.githubRepo);
+      }
     } catch {
       // Ignore network hiccup on initial check
     } finally {
@@ -271,6 +275,34 @@ export default function App() {
       setApkMsg(`External APK link (v${data.release?.version}) saved & live on Home page!`);
     } catch (err) {
       setError(err.message || "Failed to save APK link.");
+    } finally {
+      setApkUploading(false);
+    }
+  }
+
+  async function handleSyncGitHubRelease(e) {
+    e.preventDefault();
+    setError("");
+    setApkMsg("");
+    setApkUploading(true);
+    try {
+      const res = await fetch("/api/admin/apk/github-sync", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          repo: githubRepo.trim(),
+          notes: apkNotes.trim(),
+        }),
+      });
+      const data = await parseApiResponse(res);
+      if (!res.ok) throw new Error(data.error || "Failed to sync GitHub release");
+      if (data.release) setApkInfo(data.release);
+      setApkMsg(`Synced v${data.release?.version} (${data.release?.filename}) from GitHub Releases!`);
+    } catch (err) {
+      setError(err.message || "Failed to sync GitHub release.");
     } finally {
       setApkUploading(false);
     }
@@ -723,11 +755,19 @@ export default function App() {
         <div style={{ display: "flex", gap: 8, marginBottom: 12, flexWrap: "wrap" }}>
           <button
             type="button"
+            onClick={() => setApkMode("github")}
+            className="mb-btn"
+            style={{ minHeight: 36, padding: "6px 12px", ...(apkMode === "github" ? styles.primaryBtn : styles.secondaryBtn) }}
+          >
+            GitHub Releases (Recommended)
+          </button>
+          <button
+            type="button"
             onClick={() => setApkMode("upload")}
             className="mb-btn"
             style={{ minHeight: 36, padding: "6px 12px", ...(apkMode === "upload" ? styles.primaryBtn : styles.secondaryBtn) }}
           >
-            Upload .APK File (MongoDB GridFS)
+            Upload .APK File
           </button>
           <button
             type="button"
@@ -735,11 +775,45 @@ export default function App() {
             className="mb-btn"
             style={{ minHeight: 36, padding: "6px 12px", ...(apkMode === "link" ? styles.primaryBtn : styles.secondaryBtn) }}
           >
-            Paste External URL (GitHub Releases / R2)
+            Custom Direct URL
           </button>
         </div>
 
-        {apkMode === "upload" ? (
+        {apkMode === "github" ? (
+          <form onSubmit={handleSyncGitHubRelease} style={{ display: "grid", gap: 10 }}>
+            <div style={{ fontSize: 12, color: "#475569", background: "#f8fafc", padding: "10px 12px", borderRadius: 9, border: "1px solid #e2e8f0", lineHeight: 1.5 }}>
+              <strong>GitHub Flow:</strong> Repo me <em>Actions → Build &amp; Release MoveBack APK → Run workflow</em> chalayein (ya manually Release banakar <code>.apk</code> attach karein), phir yahan repo likh kar <strong>Sync Latest GitHub Release</strong> dabaein.
+            </div>
+            <div className="mb-toggle-grid">
+              <input
+                value={githubRepo}
+                onChange={(e) => setGithubRepo(e.target.value)}
+                placeholder="username/repo-name (or full GitHub URL)"
+                disabled={apkUploading}
+                required
+                style={styles.input}
+              />
+              <input
+                value={apkNotes}
+                onChange={(e) => setApkNotes(e.target.value)}
+                placeholder="Custom release notes (optional — uses GitHub notes if blank)"
+                disabled={apkUploading}
+                style={styles.input}
+              />
+            </div>
+            <div>
+              <button
+                type="submit"
+                disabled={apkUploading || !githubRepo.trim()}
+                className="mb-btn"
+                style={styles.primaryBtn}
+              >
+                {apkUploading && <Spinner />}
+                {apkUploading ? "Syncing from GitHub..." : "Sync Latest GitHub Release"}
+              </button>
+            </div>
+          </form>
+        ) : apkMode === "upload" ? (
           <form onSubmit={handleUploadApk} style={{ display: "grid", gap: 10 }}>
             <div className="mb-toggle-grid">
               <input
@@ -793,7 +867,7 @@ export default function App() {
                 type="url"
                 value={apkExternalUrl}
                 onChange={(e) => setApkExternalUrl(e.target.value)}
-                placeholder="https://github.com/user/repo/releases/download/v1.0/MoveBack.apk"
+                placeholder="https://github.com/user/repo/releases/latest/download/MoveBack.apk"
                 disabled={apkUploading}
                 required
                 style={styles.input}
