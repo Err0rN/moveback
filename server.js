@@ -61,8 +61,15 @@ const adminConfigSchema = new mongoose.Schema({
   passwordHash: { type: String, required: true },
 });
 
+const portalSettingsSchema = new mongoose.Schema({
+  key: { type: String, required: true, unique: true },
+  autoEmailOnPaid: { type: Boolean, default: false },
+  autoApproveOnRequest: { type: Boolean, default: false },
+});
+
 const Customer = mongoose.model("CustomerSubscription", customerSchema);
 const AdminConfig = mongoose.model("AdminConfig", adminConfigSchema);
+const PortalSettings = mongoose.model("PortalSettings", portalSettingsSchema);
 
 // --- Helpers ---
 function cleanStr(value, maxLen = 120) {
@@ -163,13 +170,17 @@ async function sendActivationEmail({ toEmail, customerName, deviceId, deviceMode
   const host = cleanStr(process.env.SMTP_HOST, 120) || "smtp.gmail.com";
   const port = Number(process.env.SMTP_PORT || 465);
   const user = cleanStr(process.env.SMTP_USER, 160);
-  const pass = cleanStr(process.env.SMTP_PASS, 256);
+  const pass = cleanStr(process.env.SMTP_PASS, 256).replace(/\s+/g, "");
   const from = cleanStr(process.env.SMTP_FROM, 160) || user;
 
   const transporter = nodemailer.createTransport({
     host,
     port,
     secure: port === 465,
+    requireTLS: port === 587,
+    family: 4,
+    connectionTimeout: 12000,
+    greetingTimeout: 12000,
     auth: { user, pass },
   });
 
@@ -199,6 +210,54 @@ async function expireIfNeeded(doc) {
     await doc.save();
   }
   return doc;
+}
+
+async function getPortalSettings() {
+  let doc = await PortalSettings.findOne({ key: "default" });
+  if (!doc) {
+    doc = await PortalSettings.create({
+      key: "default",
+      autoEmailOnPaid: false,
+      autoApproveOnRequest: false,
+    });
+  }
+  return doc;
+}
+
+async function issueCodeAndSendEmail(customer) {
+  const code = generateDeviceActivationCode();
+  customer.activationCodeHash = hashActivationCode(customer.deviceId, code);
+  customer.activationCodeHint = `****-${code.slice(-4)}`;
+  customer.codeUsed = false;
+  customer.codeGeneratedAt = new Date();
+  customer.failedVerifyCount = 0;
+  customer.verifyLockedUntil = null;
+  customer.planName = "Lifetime";
+  customer.expiresAt = null;
+  if (customer.status === "SUSPENDED") {
+    customer.status = "PENDING";
+  }
+  await customer.save();
+
+  let emailResult = { sent: false, reason: "" };
+  try {
+    emailResult = await sendActivationEmail({
+      toEmail: customer.email,
+      customerName: customer.customerName,
+      deviceId: customer.deviceId,
+      deviceModel: customer.deviceModel,
+      code,
+    });
+  } catch (mailErr) {
+    emailResult = { sent: false, reason: mailErr?.message || "Email send failed." };
+  }
+
+  return {
+    customer,
+    activationCode: code,
+    emailSent: emailResult.sent,
+    emailNote: emailResult.reason,
+  };
 }
 
 function serializeCustomerForAdmin(doc) {
@@ -269,6 +328,17 @@ app.post("/api/subscriptions/request", async (req, res) => {
       await customer.save();
     }
 
+    const portalSettings = await getPortalSettings();
+    let autoMessage = "";
+
+    if (portalSettings.autoApproveOnRequest && customer.status !== "ACTIVE" && customer.status !== "SUSPENDED") {
+      customer.paymentStatus = "PAID";
+      const issued = await issueCodeAndSendEmail(customer);
+      autoMessage = issued.emailSent
+        ? `Auto-generated Lifetime code sent to ${customer.email}! Enter it below.`
+        : "Lifetime code generated! Contact admin if email wasn't received.";
+    }
+
     return res.json({
       deviceId: customer.deviceId,
       customerName: customer.customerName,
@@ -278,7 +348,7 @@ app.post("/api/subscriptions/request", async (req, res) => {
       message:
         customer.status === "ACTIVE"
           ? "Device is already active."
-          : "Request sent! Once payment is confirmed, your single-device code will be emailed.",
+          : autoMessage || "Request sent! Once payment is confirmed, your single-device code will be emailed.",
     });
   } catch {
     return res.status(500).json({ error: "Failed to save activation request." });
@@ -425,7 +495,10 @@ app.post("/api/admin/auth/login", async (req, res) => {
 // --- Protected Admin Portal Routes ---
 app.get("/api/admin/customers", requireAdminAuth, async (_req, res) => {
   try {
-    const docs = await Customer.find().sort({ updatedAt: -1 });
+    const [docs, portalSettings] = await Promise.all([
+      Customer.find().sort({ updatedAt: -1 }),
+      getPortalSettings(),
+    ]);
     await Promise.all(docs.map((d) => expireIfNeeded(d)));
 
     const stats = {
@@ -439,10 +512,61 @@ app.get("/api/admin/customers", requireAdminAuth, async (_req, res) => {
     return res.json({
       stats,
       smtpConfigured: isSmtpConfigured(),
+      smtpUser: isSmtpConfigured() ? cleanStr(process.env.SMTP_USER, 160) : "",
+      settings: {
+        autoEmailOnPaid: Boolean(portalSettings.autoEmailOnPaid),
+        autoApproveOnRequest: Boolean(portalSettings.autoApproveOnRequest),
+      },
       customers: docs.map(serializeCustomerForAdmin),
     });
   } catch {
     return res.status(500).json({ error: "Failed to load customers." });
+  }
+});
+
+app.put("/api/admin/settings", requireAdminAuth, async (req, res) => {
+  try {
+    const portalSettings = await getPortalSettings();
+    if (typeof req.body?.autoEmailOnPaid === "boolean") {
+      portalSettings.autoEmailOnPaid = req.body.autoEmailOnPaid;
+    }
+    if (typeof req.body?.autoApproveOnRequest === "boolean") {
+      portalSettings.autoApproveOnRequest = req.body.autoApproveOnRequest;
+    }
+    await portalSettings.save();
+    return res.json({
+      settings: {
+        autoEmailOnPaid: Boolean(portalSettings.autoEmailOnPaid),
+        autoApproveOnRequest: Boolean(portalSettings.autoApproveOnRequest),
+      },
+    });
+  } catch {
+    return res.status(500).json({ error: "Failed to save portal settings." });
+  }
+});
+
+app.post("/api/admin/smtp/test", requireAdminAuth, async (req, res) => {
+  try {
+    if (!isSmtpConfigured()) {
+      return res.status(400).json({ error: "Set SMTP_USER and SMTP_PASS (Gmail App Password) in Render first." });
+    }
+    const targetEmail = cleanStr(req.body?.email, 160).toLowerCase() || cleanStr(process.env.SMTP_USER, 160);
+    if (!isValidEmail(targetEmail)) {
+      return res.status(400).json({ error: "Please enter a valid recipient email." });
+    }
+    const result = await sendActivationEmail({
+      toEmail: targetEmail,
+      customerName: "Admin Test",
+      deviceId: "TEST-DEVICE-0001",
+      deviceModel: "SMTP Verification",
+      code: "MB-TEST-1234",
+    });
+    if (!result.sent) {
+      return res.status(502).json({ error: result.reason || "Test email failed." });
+    }
+    return res.json({ ok: true, sentTo: targetEmail });
+  } catch (err) {
+    return res.status(502).json({ error: err?.message || "Gmail SMTP authentication failed. Check SMTP_USER and App Password." });
   }
 });
 
@@ -459,6 +583,22 @@ app.post("/api/admin/customers/:id/mark-paid", requireAdminAuth, async (req, res
       { new: true }
     );
     if (!updated) return res.status(404).json({ error: "Customer not found." });
+
+    const portalSettings = await getPortalSettings();
+    const shouldAutoIssue =
+      paymentStatus === "PAID" &&
+      (req.body?.generateAndEmail === true || (portalSettings.autoEmailOnPaid && !updated.activationCodeHash));
+
+    if (shouldAutoIssue) {
+      const issued = await issueCodeAndSendEmail(updated);
+      return res.json({
+        customer: serializeCustomerForAdmin(issued.customer),
+        activationCode: issued.activationCode,
+        emailSent: issued.emailSent,
+        emailNote: issued.emailNote,
+      });
+    }
+
     return res.json({ customer: serializeCustomerForAdmin(updated) });
   } catch {
     return res.status(500).json({ error: "Failed to update payment status." });
@@ -474,8 +614,7 @@ app.post("/api/admin/customers/:id/generate-code", requireAdminAuth, async (req,
     const customer = await Customer.findById(id);
     if (!customer) return res.status(404).json({ error: "Customer not found." });
 
-    const markPaidNow = req.body?.markPaid === true;
-    if (markPaidNow) {
+    if (req.body?.markPaid === true) {
       customer.paymentStatus = "PAID";
     }
     if (customer.paymentStatus !== "PAID") {
@@ -490,36 +629,12 @@ app.post("/api/admin/customers/:id/generate-code", requireAdminAuth, async (req,
       customer.email = overrideEmail;
     }
 
-    const code = generateDeviceActivationCode();
-    customer.activationCodeHash = hashActivationCode(customer.deviceId, code);
-    customer.activationCodeHint = `****-${code.slice(-4)}`;
-    customer.codeUsed = false;
-    customer.codeGeneratedAt = new Date();
-    customer.planName = "Lifetime";
-    customer.expiresAt = null;
-    if (customer.status === "SUSPENDED") {
-      customer.status = "PENDING";
-    }
-    await customer.save();
-
-    let emailResult = { sent: false, reason: "" };
-    try {
-      emailResult = await sendActivationEmail({
-        toEmail: customer.email,
-        customerName: customer.customerName,
-        deviceId: customer.deviceId,
-        deviceModel: customer.deviceModel,
-        code,
-      });
-    } catch (mailErr) {
-      emailResult = { sent: false, reason: mailErr.message || "Email send failed." };
-    }
-
+    const issued = await issueCodeAndSendEmail(customer);
     return res.json({
-      customer: serializeCustomerForAdmin(customer),
-      activationCode: code,
-      emailSent: emailResult.sent,
-      emailNote: emailResult.reason,
+      customer: serializeCustomerForAdmin(issued.customer),
+      activationCode: issued.activationCode,
+      emailSent: issued.emailSent,
+      emailNote: issued.emailNote,
     });
   } catch {
     return res.status(500).json({ error: "Failed to generate activation code." });
