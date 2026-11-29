@@ -67,9 +67,24 @@ const portalSettingsSchema = new mongoose.Schema({
   autoApproveOnRequest: { type: Boolean, default: false },
 });
 
+const apkReleaseSchema = new mongoose.Schema(
+  {
+    key: { type: String, required: true, unique: true },
+    mode: { type: String, enum: ["gridfs", "url"], required: true },
+    version: { type: String, default: "1.0.0", trim: true, maxlength: 40 },
+    notes: { type: String, default: "", trim: true, maxlength: 500 },
+    filename: { type: String, default: "MoveBack-latest.apk", trim: true, maxlength: 140 },
+    sizeBytes: { type: Number, default: 0 },
+    gridFsFileId: { type: mongoose.Schema.Types.ObjectId, default: null },
+    externalUrl: { type: String, default: "", trim: true, maxlength: 1000 },
+  },
+  { timestamps: true }
+);
+
 const Customer = mongoose.model("CustomerSubscription", customerSchema);
 const AdminConfig = mongoose.model("AdminConfig", adminConfigSchema);
 const PortalSettings = mongoose.model("PortalSettings", portalSettingsSchema);
+const ApkRelease = mongoose.model("ApkRelease", apkReleaseSchema);
 
 // --- Helpers ---
 function cleanStr(value, maxLen = 120) {
@@ -693,6 +708,256 @@ app.delete("/api/admin/customers/:id", requireAdminAuth, async (req, res) => {
     return res.json({ deletedId: id });
   } catch {
     return res.status(500).json({ error: "Failed to delete customer." });
+  }
+});
+
+// --- APK Hosting & Public Download Routes ---
+const MAX_APK_BYTES = 100 * 1024 * 1024; // 100 MB cap
+
+function getApkBucket() {
+  return new mongoose.mongo.GridFSBucket(mongoose.connection.db, { bucketName: "apkReleases" });
+}
+
+function sanitizeApkFilename(rawName) {
+  const base = path.basename(String(rawName || "MoveBack-latest.apk"));
+  const cleaned = base.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 120);
+  if (!cleaned.toLowerCase().endsWith(".apk")) return `${cleaned || "MoveBack-latest"}.apk`;
+  return cleaned;
+}
+
+function isValidHttpUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.protocol === "https:" || parsed.protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+
+function serializeApkRelease(doc) {
+  if (!doc) return { available: false };
+  return {
+    available: true,
+    mode: doc.mode,
+    version: doc.version || "1.0.0",
+    notes: doc.notes || "",
+    filename: doc.filename || "MoveBack-latest.apk",
+    sizeBytes: doc.sizeBytes || 0,
+    externalUrl: doc.mode === "url" ? doc.externalUrl : "",
+    downloadUrl: "/api/public/apk/download",
+    updatedAt: doc.updatedAt,
+  };
+}
+
+async function deleteGridFsFileQuietly(fileId) {
+  if (!fileId) return;
+  try {
+    await getApkBucket().delete(new mongoose.Types.ObjectId(fileId));
+  } catch {
+    // Ignore if already deleted
+  }
+}
+
+app.get("/api/public/apk", async (_req, res) => {
+  try {
+    const doc = await ApkRelease.findOne({ key: "latest" });
+    return res.json(serializeApkRelease(doc));
+  } catch {
+    return res.status(500).json({ error: "Failed to check latest APK." });
+  }
+});
+
+app.get("/api/public/apk/download", async (_req, res) => {
+  try {
+    const doc = await ApkRelease.findOne({ key: "latest" });
+    if (!doc) {
+      return res.status(404).json({ error: "APK not uploaded yet. Please contact admin." });
+    }
+    if (doc.mode === "url") {
+      if (!isValidHttpUrl(doc.externalUrl)) {
+        return res.status(400).json({ error: "Configured APK URL is invalid." });
+      }
+      return res.redirect(302, doc.externalUrl);
+    }
+    if (!doc.gridFsFileId) {
+      return res.status(404).json({ error: "APK file is missing." });
+    }
+    const safeName = sanitizeApkFilename(doc.filename);
+    res.setHeader("Content-Type", "application/vnd.android.package-archive");
+    res.setHeader("Content-Disposition", `attachment; filename="${safeName}"`);
+    if (doc.sizeBytes > 0) {
+      res.setHeader("Content-Length", String(doc.sizeBytes));
+    }
+    const stream = getApkBucket().openDownloadStream(new mongoose.Types.ObjectId(doc.gridFsFileId));
+    stream.on("error", () => {
+      if (!res.headersSent) res.status(404).json({ error: "Failed to read APK stream." });
+      else res.end();
+    });
+    return stream.pipe(res);
+  } catch {
+    return res.status(500).json({ error: "Failed to download APK." });
+  }
+});
+
+app.post("/api/admin/apk/upload", requireAdminAuth, async (req, res) => {
+  const declaredLen = Number(req.headers["content-length"] || 0);
+  if (declaredLen > MAX_APK_BYTES) {
+    return res.status(413).json({ error: "APK exceeds 100 MB upload limit. Use External URL (GitHub Releases) for larger files." });
+  }
+
+  let rawFilename = "MoveBack-latest.apk";
+  let version = "1.0.0";
+  let notes = "";
+  try {
+    rawFilename = decodeURIComponent(String(req.headers["x-apk-filename"] || "MoveBack-latest.apk"));
+    version = cleanStr(decodeURIComponent(String(req.headers["x-apk-version"] || "1.0.0")), 40) || "1.0.0";
+    notes = cleanStr(decodeURIComponent(String(req.headers["x-apk-notes"] || "")), 500);
+  } catch {
+    // fallback to defaults
+  }
+
+  if (!rawFilename.toLowerCase().endsWith(".apk")) {
+    return res.status(400).json({ error: "Only .apk files are allowed." });
+  }
+  const safeFilename = sanitizeApkFilename(rawFilename);
+
+  const bucket = getApkBucket();
+  const uploadStream = bucket.openUploadStream(safeFilename, {
+    contentType: "application/vnd.android.package-archive",
+    metadata: { version },
+  });
+
+  let totalBytes = 0;
+  let headChecked = false;
+  let headBuf = Buffer.alloc(0);
+  let aborted = false;
+
+  const failUpload = (status, message) => {
+    if (aborted) return;
+    aborted = true;
+    req.unpipe(uploadStream);
+    uploadStream.abort().catch(() => {});
+    if (!res.headersSent) res.status(status).json({ error: message });
+  };
+
+  req.on("data", (chunk) => {
+    if (aborted) return;
+    totalBytes += chunk.length;
+    if (totalBytes > MAX_APK_BYTES) {
+      failUpload(413, "APK exceeds 100 MB limit.");
+      return;
+    }
+    if (!headChecked) {
+      headBuf = Buffer.concat([headBuf, chunk]);
+      if (headBuf.length >= 4) {
+        headChecked = true;
+        // Every valid .apk is a ZIP container starting with PK\x03\x04
+        if (headBuf[0] !== 0x50 || headBuf[1] !== 0x4b || headBuf[2] !== 0x03 || headBuf[3] !== 0x04) {
+          failUpload(400, "Invalid APK file format (must be a valid .apk archive).");
+          return;
+        }
+      }
+    }
+    if (!uploadStream.write(chunk)) {
+      req.pause();
+    }
+  });
+
+  uploadStream.on("drain", () => {
+    if (!aborted) req.resume();
+  });
+
+  req.on("end", () => {
+    if (aborted) return;
+    if (totalBytes < 4) {
+      failUpload(400, "Uploaded APK file is empty.");
+      return;
+    }
+    uploadStream.end();
+  });
+
+  req.on("error", () => failUpload(400, "Upload stream interrupted."));
+  uploadStream.on("error", () => failUpload(500, "Failed to save APK to MongoDB GridFS."));
+
+  uploadStream.on("finish", async () => {
+    if (aborted) return;
+    try {
+      const existing = await ApkRelease.findOne({ key: "latest" });
+      const oldFileId = existing?.gridFsFileId;
+
+      const updated = await ApkRelease.findOneAndUpdate(
+        { key: "latest" },
+        {
+          key: "latest",
+          mode: "gridfs",
+          version,
+          notes,
+          filename: safeFilename,
+          sizeBytes: totalBytes,
+          gridFsFileId: uploadStream.id,
+          externalUrl: "",
+        },
+        { upsert: true, new: true }
+      );
+
+      if (oldFileId && String(oldFileId) !== String(uploadStream.id)) {
+        await deleteGridFsFileQuietly(oldFileId);
+      }
+      return res.json({ release: serializeApkRelease(updated) });
+    } catch {
+      await deleteGridFsFileQuietly(uploadStream.id);
+      if (!res.headersSent) return res.status(500).json({ error: "Failed to save APK release metadata." });
+    }
+  });
+});
+
+app.post("/api/admin/apk/link", requireAdminAuth, async (req, res) => {
+  try {
+    const externalUrl = cleanStr(req.body?.externalUrl, 1000);
+    const version = cleanStr(req.body?.version, 40) || "1.0.0";
+    const notes = cleanStr(req.body?.notes, 500);
+    const filename = sanitizeApkFilename(cleanStr(req.body?.filename, 120) || "MoveBack-latest.apk");
+
+    if (!isValidHttpUrl(externalUrl)) {
+      return res.status(400).json({ error: "Please enter a valid https:// or http:// APK download URL." });
+    }
+
+    const existing = await ApkRelease.findOne({ key: "latest" });
+    const oldFileId = existing?.gridFsFileId;
+
+    const updated = await ApkRelease.findOneAndUpdate(
+      { key: "latest" },
+      {
+        key: "latest",
+        mode: "url",
+        version,
+        notes,
+        filename,
+        sizeBytes: 0,
+        gridFsFileId: null,
+        externalUrl,
+      },
+      { upsert: true, new: true }
+    );
+
+    if (oldFileId) {
+      await deleteGridFsFileQuietly(oldFileId);
+    }
+    return res.json({ release: serializeApkRelease(updated) });
+  } catch {
+    return res.status(500).json({ error: "Failed to save external APK link." });
+  }
+});
+
+app.delete("/api/admin/apk", requireAdminAuth, async (_req, res) => {
+  try {
+    const existing = await ApkRelease.findOneAndDelete({ key: "latest" });
+    if (existing?.gridFsFileId) {
+      await deleteGridFsFileQuietly(existing.gridFsFileId);
+    }
+    return res.json({ release: { available: false } });
+  } catch {
+    return res.status(500).json({ error: "Failed to remove APK release." });
   }
 });
 

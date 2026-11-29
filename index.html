@@ -85,6 +85,25 @@
         grid-template-columns: repeat(2, minmax(0, 1fr));
         gap: 12px;
       }
+      .mb-feature-grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 12px;
+        margin-bottom: 16px;
+      }
+      .mb-progress-track {
+        width: 100%;
+        height: 8px;
+        background: #e2e8f0;
+        border-radius: 999px;
+        overflow: hidden;
+        margin-top: 8px;
+      }
+      .mb-progress-fill {
+        height: 100%;
+        background: #006b76;
+        transition: width 0.2s ease;
+      }
       @media (max-width: 680px) {
         .mb-page {
           padding: 14px 12px 36px;
@@ -93,7 +112,7 @@
           grid-template-columns: repeat(2, minmax(0, 1fr));
           gap: 10px;
         }
-        .mb-toggle-grid {
+        .mb-toggle-grid, .mb-feature-grid {
           grid-template-columns: 1fr;
         }
         .mb-customer-row {

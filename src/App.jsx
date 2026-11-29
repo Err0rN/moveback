@@ -24,6 +24,12 @@ function Spinner({ large = false }) {
   return <span className={`mb-spinner ${large ? "mb-spinner-lg" : ""}`} aria-hidden="true" />;
 }
 
+function formatBytes(bytes) {
+  if (!bytes || bytes <= 0) return "";
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 async function parseApiResponse(res) {
   const text = await res.text();
   if (!text) return {};
@@ -35,6 +41,15 @@ async function parseApiResponse(res) {
 }
 
 export default function App() {
+  const [view, setView] = useState(() =>
+    typeof window !== "undefined" && window.location.pathname.startsWith("/admin") ? "admin" : "home"
+  );
+
+  // Public APK state
+  const [apkInfo, setApkInfo] = useState({ available: false });
+  const [apkLoading, setApkLoading] = useState(true);
+
+  // Admin auth & portal state
   const [token, setToken] = useState("");
   const [needsBootstrap, setNeedsBootstrap] = useState(false);
   const [smtpConfigured, setSmtpConfigured] = useState(false);
@@ -49,6 +64,16 @@ export default function App() {
   const [portalSettings, setPortalSettings] = useState({ autoEmailOnPaid: false, autoApproveOnRequest: false });
   const [settingsSaving, setSettingsSaving] = useState(false);
 
+  // Admin APK upload/link state
+  const [apkMode, setApkMode] = useState("upload");
+  const [apkFile, setApkFile] = useState(null);
+  const [apkVersion, setApkVersion] = useState("1.0.0");
+  const [apkNotes, setApkNotes] = useState("");
+  const [apkExternalUrl, setApkExternalUrl] = useState("");
+  const [apkUploading, setApkUploading] = useState(false);
+  const [apkProgress, setApkProgress] = useState(0);
+  const [apkMsg, setApkMsg] = useState("");
+
   const [filter, setFilter] = useState("ALL");
   const [search, setSearch] = useState("");
   const [isRefreshing, setIsRefreshing] = useState(false);
@@ -61,16 +86,38 @@ export default function App() {
   const [emailPromptId, setEmailPromptId] = useState("");
   const [emailInput, setEmailInput] = useState("");
 
+  async function loadPublicApk() {
+    setApkLoading(true);
+    try {
+      const res = await fetch("/api/public/apk");
+      const data = await parseApiResponse(res);
+      if (res.ok) setApkInfo(data);
+    } catch {
+      // Ignore network hiccup on initial check
+    } finally {
+      setApkLoading(false);
+    }
+  }
+
   useEffect(() => {
+    loadPublicApk();
     fetch("/api/admin/auth/status")
       .then((r) => parseApiResponse(r))
       .then((data) => {
         setNeedsBootstrap(Boolean(data.needsBootstrap));
         setSmtpConfigured(Boolean(data.smtpConfigured));
       })
-      .catch(() => setError("Backend server unreachable."))
+      .catch(() => {})
       .finally(() => setAuthLoading(false));
   }, []);
+
+  function switchView(nextView) {
+    setView(nextView);
+    setError("");
+    if (typeof window !== "undefined") {
+      window.history.replaceState(null, "", nextView === "admin" ? "/admin" : "/");
+    }
+  }
 
   async function loadCustomers(authToken = token) {
     if (!authToken) return;
@@ -150,6 +197,105 @@ export default function App() {
     }
   }
 
+  function handleUploadApk(e) {
+    e.preventDefault();
+    if (!apkFile) {
+      setError("Please select a .apk file first.");
+      return;
+    }
+    setError("");
+    setApkMsg("");
+    setApkUploading(true);
+    setApkProgress(0);
+
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", "/api/admin/apk/upload", true);
+    xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+    xhr.setRequestHeader("Content-Type", "application/octet-stream");
+    xhr.setRequestHeader("X-Apk-Filename", encodeURIComponent(apkFile.name));
+    xhr.setRequestHeader("X-Apk-Version", encodeURIComponent(apkVersion.trim() || "1.0.0"));
+    xhr.setRequestHeader("X-Apk-Notes", encodeURIComponent(apkNotes.trim()));
+
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable && ev.total > 0) {
+        setApkProgress(Math.round((ev.loaded / ev.total) * 100));
+      }
+    };
+
+    xhr.onload = () => {
+      setApkUploading(false);
+      let data = {};
+      try {
+        data = JSON.parse(xhr.responseText || "{}");
+      } catch {
+        data = { error: `Server returned HTTP ${xhr.status}` };
+      }
+      if (xhr.status >= 200 && xhr.status < 300 && data.release) {
+        setApkInfo(data.release);
+        setApkFile(null);
+        setApkMsg(`APK v${data.release.version} uploaded & live on Home page!`);
+      } else {
+        setError(data.error || "APK upload failed.");
+      }
+    };
+
+    xhr.onerror = () => {
+      setApkUploading(false);
+      setError("Network error while uploading APK.");
+    };
+
+    xhr.send(apkFile);
+  }
+
+  async function handleSaveExternalApkUrl(e) {
+    e.preventDefault();
+    setError("");
+    setApkMsg("");
+    setApkUploading(true);
+    try {
+      const res = await fetch("/api/admin/apk/link", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          externalUrl: apkExternalUrl.trim(),
+          version: apkVersion.trim() || "1.0.0",
+          notes: apkNotes.trim(),
+        }),
+      });
+      const data = await parseApiResponse(res);
+      if (!res.ok) throw new Error(data.error || "Failed to save APK link");
+      if (data.release) setApkInfo(data.release);
+      setApkMsg(`External APK link (v${data.release?.version}) saved & live on Home page!`);
+    } catch (err) {
+      setError(err.message || "Failed to save APK link.");
+    } finally {
+      setApkUploading(false);
+    }
+  }
+
+  async function handleDeleteApk() {
+    setError("");
+    setApkMsg("");
+    setApkUploading(true);
+    try {
+      const res = await fetch("/api/admin/apk", {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await parseApiResponse(res);
+      if (!res.ok) throw new Error(data.error || "Failed to remove APK");
+      setApkInfo(data.release || { available: false });
+      setApkMsg("Published APK removed from Home page.");
+    } catch (err) {
+      setError(err.message || "Failed to delete APK.");
+    } finally {
+      setApkUploading(false);
+    }
+  }
+
   async function runAction(id, actionKey, path, method = "POST", body = null) {
     setBusyAction(`${id}:${actionKey}`);
     setError("");
@@ -222,55 +368,233 @@ export default function App() {
     }
   }
 
+  // Top Navigation Bar (always visible)
+  const topNav = (
+    <div style={{ ...styles.card, marginBottom: 16, padding: "12px 16px" }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+        <div
+          onClick={() => switchView("home")}
+          style={{ display: "flex", alignItems: "center", gap: 10, cursor: "pointer" }}
+        >
+          <div
+            style={{
+              width: 36,
+              height: 36,
+              borderRadius: 10,
+              background: "linear-gradient(135deg, #006b76, #0d9488)",
+              color: "#fff",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              fontWeight: 800,
+              fontSize: 16,
+            }}
+          >
+            MB
+          </div>
+          <div>
+            <div style={{ fontWeight: 800, fontSize: 16, lineHeight: 1.1 }}>MoveBack</div>
+            <div style={{ fontSize: 11, color: "#475569" }}>Smart Eye Distance Protection</div>
+          </div>
+        </div>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <button
+            type="button"
+            onClick={() => switchView("home")}
+            className="mb-btn"
+            style={{ minHeight: 36, padding: "7px 14px", ...(view === "home" ? styles.primaryBtn : styles.secondaryBtn) }}
+          >
+            Download App
+          </button>
+          <button
+            type="button"
+            onClick={() => switchView("admin")}
+            className="mb-btn"
+            style={{ minHeight: 36, padding: "7px 14px", ...(view === "admin" ? styles.primaryBtn : styles.secondaryBtn) }}
+          >
+            {token ? "Admin Dashboard" : "Admin Login"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+
+  // --- PUBLIC HOME PAGE (NO LOGIN REQUIRED) ---
+  if (view === "home") {
+    return (
+      <div className="mb-page">
+        {topNav}
+
+        {/* Hero + Public APK Download Card */}
+        <div
+          style={{
+            ...styles.card,
+            marginBottom: 16,
+            padding: 24,
+            background: "linear-gradient(135deg, #042f2e 0%, #006b76 100%)",
+            color: "#fff",
+          }}
+        >
+          <span style={styles.badge("rgba(255,255,255,0.18)", "#ecfeff")}>
+            ANDROID EYE PROTECTION APP
+          </span>
+          <h1 style={{ margin: "12px 0 8px", fontSize: 28, lineHeight: 1.2 }}>
+            Keep Your Child&apos;s Eyes Safe From Close-Screen Strain
+          </h1>
+          <p style={{ margin: "0 0 18px", color: "#ccfbf1", fontSize: 15, lineHeight: 1.55, maxWidth: 680 }}>
+            MoveBack checks screen viewing distance in real time using the front camera completely on-device.
+            Agar phone aankhon ke bahut paas aata hai, screen automatically block ho jaati hai — aur door le jaate hi turant unlock ho jaati hai.
+          </p>
+
+          {apkLoading ? (
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 8, padding: "12px 18px", borderRadius: 10, background: "rgba(255,255,255,0.15)" }}>
+              <Spinner /> Checking latest APK release...
+            </div>
+          ) : apkInfo.available ? (
+            <div>
+              <div style={{ display: "flex", gap: 12, flexWrap: "wrap", alignItems: "center" }}>
+                <a
+                  href="/api/public/apk/download"
+                  className="mb-btn"
+                  style={{
+                    background: "#22c55e",
+                    color: "#052e16",
+                    textDecoration: "none",
+                    padding: "13px 22px",
+                    fontSize: 15,
+                    fontWeight: 800,
+                    minHeight: 48,
+                  }}
+                >
+                  Download MoveBack APK (v{apkInfo.version})
+                </a>
+                <div style={{ fontSize: 13, color: "#ccfbf1" }}>
+                  {apkInfo.filename}
+                  {apkInfo.sizeBytes > 0 ? ` • ${formatBytes(apkInfo.sizeBytes)}` : ""}
+                  {apkInfo.updatedAt ? ` • Updated ${new Date(apkInfo.updatedAt).toLocaleDateString()}` : ""}
+                </div>
+              </div>
+              {apkInfo.notes && (
+                <div style={{ marginTop: 12, padding: "10px 12px", borderRadius: 10, background: "rgba(255,255,255,0.12)", fontSize: 13, color: "#ecfeff" }}>
+                  <strong>What&apos;s New:</strong> {apkInfo.notes}
+                </div>
+              )}
+            </div>
+          ) : (
+            <div style={{ display: "inline-block", padding: "12px 16px", borderRadius: 10, background: "rgba(255,255,255,0.14)", fontSize: 14, color: "#fef9c3" }}>
+              Latest APK upload pending — Admin can upload or link the APK from Admin Dashboard.
+            </div>
+          )}
+        </div>
+
+        {/* Features About MoveBack */}
+        <div className="mb-feature-grid">
+          <div style={styles.card}>
+            <div style={{ fontWeight: 700, fontSize: 15, color: "#006b76", marginBottom: 4 }}>
+              Automatic Screen Block (Custom cm)
+            </div>
+            <div style={{ fontSize: 13, color: "#475569", lineHeight: 1.5 }}>
+              Set exact block distance (e.g. 20 cm) &amp; safe distance (30 cm). Works across YouTube, games, reels, and every app — even stays protected across screen lock/unlock.
+            </div>
+          </div>
+
+          <div style={styles.card}>
+            <div style={{ fontWeight: 700, fontSize: 15, color: "#006b76", marginBottom: 4 }}>
+              100% On-Device Privacy
+            </div>
+            <div style={{ fontSize: 13, color: "#475569", lineHeight: 1.5 }}>
+              Front camera distance measurement runs strictly on your phone. No photo or video is ever saved, recorded, or uploaded to any server.
+            </div>
+          </div>
+
+          <div style={styles.card}>
+            <div style={{ fontWeight: 700, fontSize: 15, color: "#006b76", marginBottom: 4 }}>
+              Child Lock, Parent PIN &amp; App Lock
+            </div>
+            <div style={{ fontSize: 13, color: "#475569", lineHeight: 1.5 }}>
+              4-digit Parent PIN, Prevent Uninstall (Device Admin), and Settings/Uninstall App Lock keep children from disabling protection or deleting the app.
+            </div>
+          </div>
+
+          <div style={styles.card}>
+            <div style={{ fontWeight: 700, fontSize: 15, color: "#006b76", marginBottom: 4 }}>
+              Daily Schedule &amp; Lifetime License
+            </div>
+            <div style={{ fontSize: 13, color: "#475569", lineHeight: 1.5 }}>
+              Schedule automatic eye-protection hours daily, and activate easily with a single-device Lifetime activation code sent to your email.
+            </div>
+          </div>
+        </div>
+
+        {/* Parent Install & Activation Steps */}
+        <div style={styles.card}>
+          <h2 style={{ margin: "0 0 10px", fontSize: 18 }}>How to Install &amp; Activate MoveBack</h2>
+          <div style={{ display: "grid", gap: 8, fontSize: 14, color: "#334155", lineHeight: 1.5 }}>
+            <div><strong>Step 1:</strong> Tap <strong>Download MoveBack APK</strong> above and install it on your Android phone (allow <em>Install unknown apps</em> when prompted).</div>
+            <div><strong>Step 2:</strong> Open MoveBack, enter your Name &amp; Email, and tap <strong>Request Activation</strong>.</div>
+            <div><strong>Step 3:</strong> After payment confirmation, enter the single-device <strong>Lifetime Code</strong> (e.g. <code>MB-XXXX-XXXX</code>) sent to your email to unlock full protection!</div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // --- ADMIN AUTH & DASHBOARD ---
   if (authLoading) {
     return (
-      <div className="mb-page" style={{ textAlign: "center", paddingTop: 80 }}>
-        <Spinner large />
-        <div style={{ marginTop: 12, color: "#475569", fontSize: 14 }}>Loading MoveBack Admin...</div>
+      <div className="mb-page">
+        {topNav}
+        <div style={{ textAlign: "center", paddingTop: 60 }}>
+          <Spinner large />
+          <div style={{ marginTop: 12, color: "#475569", fontSize: 14 }}>Loading MoveBack Admin...</div>
+        </div>
       </div>
     );
   }
 
   if (!token) {
     return (
-      <div style={{ maxWidth: 420, margin: "60px auto", padding: 16 }}>
-        <div style={styles.card}>
-          <h2 style={{ marginTop: 0 }}>
-            {needsBootstrap ? "Set Admin Password" : "MoveBack Admin Login"}
-          </h2>
-          <p style={{ color: "#475569", fontSize: 14 }}>
-            {needsBootstrap
-              ? "Create your first admin password (min 6 chars) to manage paid Lifetime activations."
-              : "Sign in to verify payments, generate single-device codes, and email customers."}
-          </p>
-          <form onSubmit={handleAuthSubmit} style={{ display: "grid", gap: 12 }}>
-            <input
-              type="password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder="Admin password"
-              style={styles.input}
-              required
-              minLength={needsBootstrap ? 6 : 1}
-              disabled={authSubmitting}
-            />
-            {authError && <div style={{ color: "#b91c1c", fontSize: 13 }}>{authError}</div>}
-            <button
-              type="submit"
-              className="mb-btn"
-              disabled={authSubmitting}
-              style={{ ...styles.primaryBtn, padding: "12px", width: "100%" }}
-            >
-              {authSubmitting && <Spinner />}
-              {authSubmitting
-                ? needsBootstrap
-                  ? "Saving Password..."
-                  : "Signing In..."
-                : needsBootstrap
-                  ? "Save Password & Enter"
-                  : "Sign In"}
-            </button>
-          </form>
+      <div className="mb-page">
+        {topNav}
+        <div style={{ maxWidth: 420, margin: "32px auto" }}>
+          <div style={styles.card}>
+            <h2 style={{ marginTop: 0 }}>
+              {needsBootstrap ? "Set Admin Password" : "MoveBack Admin Login"}
+            </h2>
+            <p style={{ color: "#475569", fontSize: 14 }}>
+              {needsBootstrap
+                ? "Create your first admin password (min 6 chars) to upload APKs and manage paid Lifetime activations."
+                : "Sign in to upload APK releases, verify payments, generate single-device codes, and email customers."}
+            </p>
+            <form onSubmit={handleAuthSubmit} style={{ display: "grid", gap: 12 }}>
+              <input
+                type="password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="Admin password"
+                style={styles.input}
+                required
+                minLength={needsBootstrap ? 6 : 1}
+                disabled={authSubmitting}
+              />
+              {authError && <div style={{ color: "#b91c1c", fontSize: 13 }}>{authError}</div>}
+              <button
+                type="submit"
+                className="mb-btn"
+                disabled={authSubmitting}
+                style={{ ...styles.primaryBtn, padding: "12px", width: "100%" }}
+              >
+                {authSubmitting && <Spinner />}
+                {authSubmitting
+                  ? needsBootstrap
+                    ? "Saving Password..."
+                    : "Signing In..."
+                  : needsBootstrap
+                    ? "Save Password & Enter"
+                    : "Sign In"}
+              </button>
+            </form>
+          </div>
         </div>
       </div>
     );
@@ -292,6 +616,8 @@ export default function App() {
 
   return (
     <div className="mb-page">
+      {topNav}
+
       <div style={styles.header}>
         <div>
           <h1 style={{ margin: 0, fontSize: 22 }}>MoveBack Lifetime Admin</h1>
@@ -354,6 +680,159 @@ export default function App() {
           {smtpTestMsg}
         </div>
       )}
+
+      {error && (
+        <div style={{ ...styles.card, color: "#b91c1c", background: "#fef2f2", border: "1px solid #fecaca", marginBottom: 14 }}>
+          {error}
+        </div>
+      )}
+
+      {/* APK Upload & Public Download Management */}
+      <div style={{ ...styles.card, marginBottom: 16 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap", marginBottom: 10 }}>
+          <div>
+            <strong style={{ fontSize: 15 }}>MoveBack APK Release (Public Home Download)</strong>
+            <div style={{ fontSize: 12, color: "#475569", marginTop: 2 }}>
+              {apkInfo.available
+                ? `Live: v${apkInfo.version} (${apkInfo.filename}${apkInfo.sizeBytes ? `, ${formatBytes(apkInfo.sizeBytes)}` : ""}) • Stored on ${apkInfo.mode === "gridfs" ? "MongoDB GridFS" : "External URL"}`
+                : "No APK published yet — upload a .apk file or paste a GitHub Releases link."}
+            </div>
+          </div>
+          {apkInfo.available && (
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <a
+                href="/api/public/apk/download"
+                className="mb-btn"
+                style={{ ...styles.secondaryBtn, textDecoration: "none", minHeight: 36, padding: "6px 12px" }}
+              >
+                Test Download
+              </a>
+              <button
+                type="button"
+                disabled={apkUploading}
+                onClick={handleDeleteApk}
+                className="mb-btn"
+                style={{ ...styles.dangerBtn, minHeight: 36, padding: "6px 12px" }}
+              >
+                Remove
+              </button>
+            </div>
+          )}
+        </div>
+
+        <div style={{ display: "flex", gap: 8, marginBottom: 12, flexWrap: "wrap" }}>
+          <button
+            type="button"
+            onClick={() => setApkMode("upload")}
+            className="mb-btn"
+            style={{ minHeight: 36, padding: "6px 12px", ...(apkMode === "upload" ? styles.primaryBtn : styles.secondaryBtn) }}
+          >
+            Upload .APK File (MongoDB GridFS)
+          </button>
+          <button
+            type="button"
+            onClick={() => setApkMode("link")}
+            className="mb-btn"
+            style={{ minHeight: 36, padding: "6px 12px", ...(apkMode === "link" ? styles.primaryBtn : styles.secondaryBtn) }}
+          >
+            Paste External URL (GitHub Releases / R2)
+          </button>
+        </div>
+
+        {apkMode === "upload" ? (
+          <form onSubmit={handleUploadApk} style={{ display: "grid", gap: 10 }}>
+            <div className="mb-toggle-grid">
+              <input
+                type="file"
+                accept=".apk,application/vnd.android.package-archive"
+                disabled={apkUploading}
+                onChange={(e) => setApkFile(e.target.files?.[0] || null)}
+                style={{ ...styles.input, padding: "8px 10px" }}
+              />
+              <input
+                value={apkVersion}
+                onChange={(e) => setApkVersion(e.target.value)}
+                placeholder="Version (e.g. 1.0.0)"
+                disabled={apkUploading}
+                style={styles.input}
+              />
+            </div>
+            <input
+              value={apkNotes}
+              onChange={(e) => setApkNotes(e.target.value)}
+              placeholder="Release notes (optional, e.g. Fixed App Lock & added Lifetime code)"
+              disabled={apkUploading}
+              style={styles.input}
+            />
+            {apkUploading && (
+              <div>
+                <div style={{ fontSize: 12, color: "#006b76", fontWeight: 600 }}>
+                  Uploading APK to MongoDB... {apkProgress}%
+                </div>
+                <div className="mb-progress-track">
+                  <div className="mb-progress-fill" style={{ width: `${apkProgress}%` }} />
+                </div>
+              </div>
+            )}
+            <div>
+              <button
+                type="submit"
+                disabled={apkUploading || !apkFile}
+                className="mb-btn"
+                style={styles.primaryBtn}
+              >
+                {apkUploading && <Spinner />}
+                {apkUploading ? `Uploading (${apkProgress}%)...` : "Upload & Publish APK"}
+              </button>
+            </div>
+          </form>
+        ) : (
+          <form onSubmit={handleSaveExternalApkUrl} style={{ display: "grid", gap: 10 }}>
+            <div className="mb-toggle-grid">
+              <input
+                type="url"
+                value={apkExternalUrl}
+                onChange={(e) => setApkExternalUrl(e.target.value)}
+                placeholder="https://github.com/user/repo/releases/download/v1.0/MoveBack.apk"
+                disabled={apkUploading}
+                required
+                style={styles.input}
+              />
+              <input
+                value={apkVersion}
+                onChange={(e) => setApkVersion(e.target.value)}
+                placeholder="Version (e.g. 1.0.0)"
+                disabled={apkUploading}
+                style={styles.input}
+              />
+            </div>
+            <input
+              value={apkNotes}
+              onChange={(e) => setApkNotes(e.target.value)}
+              placeholder="Release notes (optional)"
+              disabled={apkUploading}
+              style={styles.input}
+            />
+            <div>
+              <button
+                type="submit"
+                disabled={apkUploading || !apkExternalUrl.trim()}
+                className="mb-btn"
+                style={styles.primaryBtn}
+              >
+                {apkUploading && <Spinner />}
+                {apkUploading ? "Saving Link..." : "Save External APK Link"}
+              </button>
+            </div>
+          </form>
+        )}
+
+        {apkMsg && (
+          <div style={{ marginTop: 10, padding: "8px 12px", borderRadius: 8, background: "#f0fdf4", color: "#15803d", fontSize: 13 }}>
+            {apkMsg}
+          </div>
+        )}
+      </div>
 
       {/* Auto Generate & Email Mode Settings */}
       <div style={{ ...styles.card, marginBottom: 16 }}>
@@ -511,12 +990,6 @@ export default function App() {
           />
         </div>
       </div>
-
-      {error && (
-        <div style={{ ...styles.card, color: "#b91c1c", background: "#fef2f2", border: "1px solid #fecaca", marginBottom: 14 }}>
-          {error}
-        </div>
-      )}
 
       {isRefreshing && customers.length === 0 ? (
         <div style={{ ...styles.card, textAlign: "center", padding: 36 }}>
