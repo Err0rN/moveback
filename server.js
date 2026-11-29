@@ -6,6 +6,7 @@ import cors from "cors";
 import dotenv from "dotenv";
 import express from "express";
 import mongoose from "mongoose";
+import nodemailer from "nodemailer";
 
 dotenv.config();
 
@@ -36,10 +37,18 @@ const customerSchema = new mongoose.Schema(
   {
     deviceId: { type: String, required: true, unique: true, trim: true, maxlength: 128 },
     customerName: { type: String, required: true, trim: true, maxlength: 120 },
+    email: { type: String, default: "", trim: true, lowercase: true, maxlength: 160 },
     phone: { type: String, default: "", trim: true, maxlength: 32 },
     deviceModel: { type: String, default: "Android Device", trim: true, maxlength: 120 },
+    paymentStatus: { type: String, enum: ["UNPAID", "PAID"], default: "UNPAID" },
     status: { type: String, enum: ["PENDING", "ACTIVE", "SUSPENDED"], default: "PENDING" },
     planName: { type: String, default: "", trim: true, maxlength: 40 },
+    activationCodeHash: { type: String, default: "" },
+    activationCodeHint: { type: String, default: "" },
+    codeUsed: { type: Boolean, default: false },
+    codeGeneratedAt: { type: Date, default: null },
+    failedVerifyCount: { type: Number, default: 0 },
+    verifyLockedUntil: { type: Date, default: null },
     requestedAt: { type: Date, default: Date.now },
     activatedAt: { type: Date, default: null },
     expiresAt: { type: Date, default: null },
@@ -59,6 +68,10 @@ const AdminConfig = mongoose.model("AdminConfig", adminConfigSchema);
 function cleanStr(value, maxLen = 120) {
   if (typeof value !== "string") return "";
   return value.trim().slice(0, maxLen);
+}
+
+function isValidEmail(email) {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
 }
 
 function hashPassword(password) {
@@ -116,6 +129,70 @@ function requireAdminAuth(req, res, next) {
   return next();
 }
 
+const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+function generateDeviceActivationCode() {
+  const bytes = crypto.randomBytes(8);
+  let chars = "";
+  for (let i = 0; i < 8; i++) {
+    chars += CODE_ALPHABET[bytes[i] % CODE_ALPHABET.length];
+  }
+  return `MB-${chars.slice(0, 4)}-${chars.slice(4, 8)}`;
+}
+
+function normalizeCode(raw) {
+  return cleanStr(raw, 32).toUpperCase().replace(/[^A-Z0-9-]/g, "");
+}
+
+function hashActivationCode(deviceId, code) {
+  return crypto.createHash("sha256").update(`${deviceId}::${code}`).digest("hex");
+}
+
+function isSmtpConfigured() {
+  return Boolean(cleanStr(process.env.SMTP_USER, 160) && cleanStr(process.env.SMTP_PASS, 256));
+}
+
+async function sendActivationEmail({ toEmail, customerName, deviceId, deviceModel, code }) {
+  if (!isSmtpConfigured()) {
+    return { sent: false, reason: "SMTP credentials not configured on server." };
+  }
+  if (!toEmail || !isValidEmail(toEmail)) {
+    return { sent: false, reason: "Customer email address is missing or invalid." };
+  }
+
+  const host = cleanStr(process.env.SMTP_HOST, 120) || "smtp.gmail.com";
+  const port = Number(process.env.SMTP_PORT || 465);
+  const user = cleanStr(process.env.SMTP_USER, 160);
+  const pass = cleanStr(process.env.SMTP_PASS, 256);
+  const from = cleanStr(process.env.SMTP_FROM, 160) || user;
+
+  const transporter = nodemailer.createTransport({
+    host,
+    port,
+    secure: port === 465,
+    auth: { user, pass },
+  });
+
+  await transporter.sendMail({
+    from,
+    to: toEmail,
+    subject: "MoveBack Lifetime Activation Code",
+    text: [
+      `Hello ${customerName},`,
+      "",
+      "Your MoveBack Lifetime subscription payment is confirmed.",
+      "",
+      `Activation Code: ${code}`,
+      `Bound Device ID / IMEI: ${deviceId} (${deviceModel})`,
+      "",
+      "Note: This code works ONLY on the device listed above for Lifetime access.",
+      "Open the MoveBack app on your phone, enter this Activation Code, and tap Activate Now.",
+    ].join("\n"),
+  });
+
+  return { sent: true, reason: "" };
+}
+
 async function expireIfNeeded(doc) {
   if (doc && doc.status === "ACTIVE" && doc.expiresAt && doc.expiresAt.getTime() <= Date.now()) {
     doc.status = "SUSPENDED";
@@ -124,20 +201,46 @@ async function expireIfNeeded(doc) {
   return doc;
 }
 
+function serializeCustomerForAdmin(doc) {
+  return {
+    _id: doc._id,
+    deviceId: doc.deviceId,
+    customerName: doc.customerName,
+    email: doc.email || "",
+    phone: doc.phone || "",
+    deviceModel: doc.deviceModel || "Android Device",
+    paymentStatus: doc.paymentStatus || "UNPAID",
+    status: doc.status,
+    planName: doc.planName || "",
+    hasCode: Boolean(doc.activationCodeHash),
+    activationCodeHint: doc.activationCodeHint || "",
+    codeUsed: Boolean(doc.codeUsed),
+    codeGeneratedAt: doc.codeGeneratedAt,
+    requestedAt: doc.requestedAt,
+    activatedAt: doc.activatedAt,
+    expiresAt: doc.expiresAt,
+    createdAt: doc.createdAt,
+  };
+}
+
 // --- Public Mobile App Subscription Routes ---
 app.get("/api/health", (_req, res) => {
-  res.json({ ok: true, dbConnected: mongoose.connection.readyState === 1 });
+  res.json({ ok: true, dbConnected: mongoose.connection.readyState === 1, smtpConfigured: isSmtpConfigured() });
 });
 
 app.post("/api/subscriptions/request", async (req, res) => {
   try {
     const deviceId = cleanStr(req.body?.deviceId, 128).toUpperCase();
     const customerName = cleanStr(req.body?.customerName, 120);
+    const email = cleanStr(req.body?.email, 160).toLowerCase();
     const phone = cleanStr(req.body?.phone, 32);
     const deviceModel = cleanStr(req.body?.deviceModel, 120) || "Android Device";
 
     if (!deviceId || !customerName) {
       return res.status(400).json({ error: "Device ID and Customer Name are required." });
+    }
+    if (email && !isValidEmail(email)) {
+      return res.status(400).json({ error: "Please enter a valid email address." });
     }
 
     let customer = await Customer.findOne({ deviceId });
@@ -147,13 +250,16 @@ app.post("/api/subscriptions/request", async (req, res) => {
       customer = await Customer.create({
         deviceId,
         customerName,
+        email,
         phone,
         deviceModel,
+        paymentStatus: "UNPAID",
         status: "PENDING",
         requestedAt: new Date(),
       });
     } else {
       customer.customerName = customerName;
+      if (email) customer.email = email;
       if (phone) customer.phone = phone;
       customer.deviceModel = deviceModel;
       if (customer.status !== "ACTIVE") {
@@ -172,10 +278,77 @@ app.post("/api/subscriptions/request", async (req, res) => {
       message:
         customer.status === "ACTIVE"
           ? "Device is already active."
-          : "Activation request submitted. Waiting for admin approval.",
+          : "Request sent! Once payment is confirmed, your single-device code will be emailed.",
     });
-  } catch (err) {
+  } catch {
     return res.status(500).json({ error: "Failed to save activation request." });
+  }
+});
+
+app.post("/api/subscriptions/verify-code", async (req, res) => {
+  try {
+    const deviceId = cleanStr(req.body?.deviceId, 128).toUpperCase();
+    const code = normalizeCode(req.body?.code);
+
+    if (!deviceId || !code) {
+      return res.status(400).json({ error: "Device ID and Activation Code are required." });
+    }
+
+    const customer = await Customer.findOne({ deviceId });
+    if (!customer) {
+      return res.status(404).json({ error: "No request found for this device. Tap Request Activation first." });
+    }
+
+    if (customer.verifyLockedUntil && customer.verifyLockedUntil.getTime() > Date.now()) {
+      return res.status(429).json({ error: "Too many wrong attempts. Please wait 15 minutes and try again." });
+    }
+
+    if (customer.paymentStatus !== "PAID") {
+      return res.status(403).json({ error: "Payment is not marked Paid yet. Contact admin." });
+    }
+
+    if (!customer.activationCodeHash) {
+      return res.status(400).json({ error: "No activation code generated for this device yet." });
+    }
+
+    const expectedHash = hashActivationCode(deviceId, code);
+    const a = Buffer.from(expectedHash, "hex");
+    const b = Buffer.from(customer.activationCodeHash, "hex");
+    const matches = a.length === b.length && crypto.timingSafeEqual(a, b);
+
+    if (!matches) {
+      customer.failedVerifyCount = (customer.failedVerifyCount || 0) + 1;
+      if (customer.failedVerifyCount >= 5) {
+        customer.verifyLockedUntil = new Date(Date.now() + 15 * 60 * 1000);
+        customer.failedVerifyCount = 0;
+      }
+      await customer.save();
+      return res.status(401).json({ error: "Invalid activation code for this device." });
+    }
+
+    if (customer.status === "SUSPENDED") {
+      return res.status(403).json({ error: "Subscription was suspended by admin." });
+    }
+
+    customer.status = "ACTIVE";
+    customer.planName = "Lifetime";
+    customer.codeUsed = true;
+    customer.failedVerifyCount = 0;
+    customer.verifyLockedUntil = null;
+    if (!customer.activatedAt) customer.activatedAt = new Date();
+    customer.expiresAt = null; // Paid devices receive Lifetime access
+    await customer.save();
+
+    return res.json({
+      deviceId: customer.deviceId,
+      customerName: customer.customerName,
+      status: customer.status,
+      planName: customer.planName,
+      expiresAtMillis: 0,
+      message: "Lifetime subscription activated on this device!",
+    });
+  } catch {
+    return res.status(500).json({ error: "Failed to verify activation code." });
   }
 });
 
@@ -207,10 +380,10 @@ app.get("/api/subscriptions/status", async (req, res) => {
 app.get("/api/admin/auth/status", async (_req, res) => {
   const envPass = cleanStr(process.env.ADMIN_PASSWORD, 128);
   if (envPass) {
-    return res.json({ needsBootstrap: false });
+    return res.json({ needsBootstrap: false, smtpConfigured: isSmtpConfigured() });
   }
   const existing = await AdminConfig.findOne({ key: "primary_admin" });
-  return res.json({ needsBootstrap: !existing });
+  return res.json({ needsBootstrap: !existing, smtpConfigured: isSmtpConfigured() });
 });
 
 app.post("/api/admin/auth/bootstrap", async (req, res) => {
@@ -259,12 +432,97 @@ app.get("/api/admin/customers", requireAdminAuth, async (_req, res) => {
       total: docs.length,
       active: docs.filter((c) => c.status === "ACTIVE").length,
       pending: docs.filter((c) => c.status === "PENDING").length,
+      paid: docs.filter((c) => c.paymentStatus === "PAID").length,
       suspended: docs.filter((c) => c.status === "SUSPENDED").length,
     };
 
-    return res.json({ stats, customers: docs });
+    return res.json({
+      stats,
+      smtpConfigured: isSmtpConfigured(),
+      customers: docs.map(serializeCustomerForAdmin),
+    });
   } catch {
     return res.status(500).json({ error: "Failed to load customers." });
+  }
+});
+
+app.post("/api/admin/customers/:id/mark-paid", requireAdminAuth, async (req, res) => {
+  try {
+    const id = cleanStr(req.params.id, 64);
+    if (!mongoose.isValidObjectId(id)) {
+      return res.status(400).json({ error: "Invalid customer ID." });
+    }
+    const paymentStatus = req.body?.paid === false ? "UNPAID" : "PAID";
+    const updated = await Customer.findByIdAndUpdate(
+      id,
+      { paymentStatus },
+      { new: true }
+    );
+    if (!updated) return res.status(404).json({ error: "Customer not found." });
+    return res.json({ customer: serializeCustomerForAdmin(updated) });
+  } catch {
+    return res.status(500).json({ error: "Failed to update payment status." });
+  }
+});
+
+app.post("/api/admin/customers/:id/generate-code", requireAdminAuth, async (req, res) => {
+  try {
+    const id = cleanStr(req.params.id, 64);
+    if (!mongoose.isValidObjectId(id)) {
+      return res.status(400).json({ error: "Invalid customer ID." });
+    }
+    const customer = await Customer.findById(id);
+    if (!customer) return res.status(404).json({ error: "Customer not found." });
+
+    const markPaidNow = req.body?.markPaid === true;
+    if (markPaidNow) {
+      customer.paymentStatus = "PAID";
+    }
+    if (customer.paymentStatus !== "PAID") {
+      return res.status(400).json({ error: "Mark payment as PAID before generating a Lifetime activation code." });
+    }
+
+    const overrideEmail = cleanStr(req.body?.email, 160).toLowerCase();
+    if (overrideEmail) {
+      if (!isValidEmail(overrideEmail)) {
+        return res.status(400).json({ error: "Invalid email address." });
+      }
+      customer.email = overrideEmail;
+    }
+
+    const code = generateDeviceActivationCode();
+    customer.activationCodeHash = hashActivationCode(customer.deviceId, code);
+    customer.activationCodeHint = `****-${code.slice(-4)}`;
+    customer.codeUsed = false;
+    customer.codeGeneratedAt = new Date();
+    customer.planName = "Lifetime";
+    customer.expiresAt = null;
+    if (customer.status === "SUSPENDED") {
+      customer.status = "PENDING";
+    }
+    await customer.save();
+
+    let emailResult = { sent: false, reason: "" };
+    try {
+      emailResult = await sendActivationEmail({
+        toEmail: customer.email,
+        customerName: customer.customerName,
+        deviceId: customer.deviceId,
+        deviceModel: customer.deviceModel,
+        code,
+      });
+    } catch (mailErr) {
+      emailResult = { sent: false, reason: mailErr.message || "Email send failed." };
+    }
+
+    return res.json({
+      customer: serializeCustomerForAdmin(customer),
+      activationCode: code,
+      emailSent: emailResult.sent,
+      emailNote: emailResult.reason,
+    });
+  } catch {
+    return res.status(500).json({ error: "Failed to generate activation code." });
   }
 });
 
@@ -274,22 +532,18 @@ app.post("/api/admin/customers/:id/activate", requireAdminAuth, async (req, res)
     if (!mongoose.isValidObjectId(id)) {
       return res.status(400).json({ error: "Invalid customer ID." });
     }
-    const rawDays = Number(req.body?.planDays ?? 365);
-    const planDays = Number.isFinite(rawDays) && rawDays >= 0 ? rawDays : 365;
-    const planName =
-      cleanStr(req.body?.planName, 40) ||
-      (planDays === 0 ? "Lifetime" : planDays <= 31 ? "Monthly" : "Yearly");
+    const customer = await Customer.findById(id);
+    if (!customer) return res.status(404).json({ error: "Customer not found." });
+    if (customer.paymentStatus !== "PAID") {
+      return res.status(400).json({ error: "Payment must be marked PAID before Lifetime activation." });
+    }
 
-    const now = new Date();
-    const expiresAt = planDays === 0 ? null : new Date(now.getTime() + planDays * 86_400_000);
-
-    const updated = await Customer.findByIdAndUpdate(
-      id,
-      { status: "ACTIVE", planName, activatedAt: now, expiresAt },
-      { new: true }
-    );
-    if (!updated) return res.status(404).json({ error: "Customer not found." });
-    return res.json({ customer: updated });
+    customer.status = "ACTIVE";
+    customer.planName = "Lifetime";
+    customer.activatedAt = new Date();
+    customer.expiresAt = null;
+    await customer.save();
+    return res.json({ customer: serializeCustomerForAdmin(customer) });
   } catch {
     return res.status(500).json({ error: "Failed to activate customer." });
   }
@@ -307,7 +561,7 @@ app.post("/api/admin/customers/:id/deactivate", requireAdminAuth, async (req, re
       { new: true }
     );
     if (!updated) return res.status(404).json({ error: "Customer not found." });
-    return res.json({ customer: updated });
+    return res.json({ customer: serializeCustomerForAdmin(updated) });
   } catch {
     return res.status(500).json({ error: "Failed to suspend customer." });
   }

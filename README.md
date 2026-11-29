@@ -21,15 +21,16 @@ Minimal single-folder admin portal & API backend to manage MoveBack device subsc
 
 - **Android Emulator**: Use `http://10.0.2.2:5000` (default in the app).
 - **Physical Phone (e.g. Vivo on same Wi-Fi)**: Tap **Change URL** on the activation screen in MoveBack and enter `http://<YOUR-PC-IP>:5000`.
-- Tap **Request Activation** on the phone, approve it in the Admin Portal, then tap **Refresh Status** on the phone.
+- Tap **Request Activation** (with Name & Email) on the phone, mark payment as **Paid** in the Admin Portal, click **Generate & Email Code**, and enter the code (`MB-XXXX-XXXX`) in the phone app to activate Lifetime access.
 
 ## Deploying to Render (Frontend + Backend Together)
 
 1. Create a free database on **MongoDB Atlas** and copy your `MONGODB_URI`.
-2. Create a **Web Service** on **Render** connected to this repository. Leave Root Directory blank.
+2. Push `admin-portal/` to GitHub and create a **Web Service** on **Render** with Root Directory `admin-portal`.
 3. Build Command: `npm install && npm run build` — Start Command: `npm start`.
-4. Add Environment Variables: `MONGODB_URI`, `ADMIN_TOKEN_SECRET`, and optionally `ADMIN_PASSWORD`.
+4. Add Environment Variables: `MONGODB_URI`, optionally `ADMIN_PASSWORD`, plus Gmail SMTP credentials for emailing activation codes:
+   - `SMTP_HOST=smtp.gmail.com`
+   - `SMTP_PORT=465`
+   - `SMTP_USER=yourgmail@gmail.com`
+   - `SMTP_PASS=<16-char Google App Password>`
 5. Use your Render HTTPS URL (e.g. `https://moveback-admin.onrender.com`) in the MoveBack Android app under **Change URL**.
-# moveback
-# moveback
-# moveback
