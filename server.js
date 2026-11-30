@@ -41,8 +41,9 @@ const customerSchema = new mongoose.Schema(
     phone: { type: String, default: "", trim: true, maxlength: 32 },
     deviceModel: { type: String, default: "Android Device", trim: true, maxlength: 120 },
     paymentStatus: { type: String, enum: ["UNPAID", "PAID"], default: "UNPAID" },
-    status: { type: String, enum: ["PENDING", "ACTIVE", "SUSPENDED"], default: "PENDING" },
-    planName: { type: String, default: "", trim: true, maxlength: 40 },
+    status: { type: String, enum: ["PENDING", "ACTIVE", "EXPIRED", "SUSPENDED"], default: "PENDING" },
+    planMonths: { type: Number, default: 3 },
+    planName: { type: String, default: "3 Months", trim: true, maxlength: 40 },
     activationCodeHash: { type: String, default: "" },
     activationCodeHint: { type: String, default: "" },
     codeUsed: { type: Boolean, default: false },
@@ -52,6 +53,7 @@ const customerSchema = new mongoose.Schema(
     requestedAt: { type: Date, default: Date.now },
     activatedAt: { type: Date, default: null },
     expiresAt: { type: Date, default: null },
+    reminderSentAt: { type: Date, default: null },
   },
   { timestamps: true }
 );
@@ -65,6 +67,8 @@ const portalSettingsSchema = new mongoose.Schema({
   key: { type: String, required: true, unique: true },
   autoEmailOnPaid: { type: Boolean, default: false },
   autoApproveOnRequest: { type: Boolean, default: false },
+  defaultPlanMonths: { type: Number, default: 3 },
+  reminderDaysBefore: { type: Number, default: 7 },
 });
 
 const apkReleaseSchema = new mongoose.Schema(
@@ -175,20 +179,39 @@ function isSmtpConfigured() {
   return Boolean(cleanStr(process.env.SMTP_USER, 160) && cleanStr(process.env.SMTP_PASS, 256));
 }
 
-async function sendActivationEmail({ toEmail, customerName, deviceId, deviceModel, code }) {
-  if (!isSmtpConfigured()) {
-    return { sent: false, reason: "SMTP credentials not configured on server." };
-  }
-  if (!toEmail || !isValidEmail(toEmail)) {
-    return { sent: false, reason: "Customer email address is missing or invalid." };
-  }
+const VALID_PLAN_MONTHS = new Set([3, 7, 12]);
 
+function normalizePlanMonths(raw, fallback = 3) {
+  const n = Number(raw);
+  if (VALID_PLAN_MONTHS.has(n)) return n;
+  if (typeof raw === "string") {
+    if (raw.includes("12")) return 12;
+    if (raw.includes("7")) return 7;
+    if (raw.includes("3")) return 3;
+  }
+  return VALID_PLAN_MONTHS.has(fallback) ? fallback : 3;
+}
+
+function formatPlanName(months) {
+  return `${normalizePlanMonths(months)} Months`;
+}
+
+function addMonths(date, months) {
+  const d = new Date(date.getTime());
+  const originalDay = d.getDate();
+  d.setDate(1);
+  d.setMonth(d.getMonth() + months);
+  const maxDay = new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate();
+  d.setDate(Math.min(originalDay, maxDay));
+  return d;
+}
+
+function createSmtpTransporter() {
   const host = cleanStr(process.env.SMTP_HOST, 120) || "smtp.gmail.com";
   const port = Number(process.env.SMTP_PORT || 465);
   const user = cleanStr(process.env.SMTP_USER, 160);
   const pass = cleanStr(process.env.SMTP_PASS, 256).replace(/\s+/g, "");
   const from = cleanStr(process.env.SMTP_FROM, 160) || user;
-
   const transporter = nodemailer.createTransport({
     host,
     port,
@@ -199,21 +222,77 @@ async function sendActivationEmail({ toEmail, customerName, deviceId, deviceMode
     greetingTimeout: 12000,
     auth: { user, pass },
   });
+  return { transporter, from };
+}
+
+async function sendActivationEmail({ toEmail, customerName, deviceId, deviceModel, code, planName }) {
+  if (!isSmtpConfigured()) {
+    return { sent: false, reason: "SMTP credentials not configured on server." };
+  }
+  if (!toEmail || !isValidEmail(toEmail)) {
+    return { sent: false, reason: "Customer email address is missing or invalid." };
+  }
+
+  const resolvedPlan = planName || "3 Months";
+  const { transporter, from } = createSmtpTransporter();
 
   await transporter.sendMail({
     from,
     to: toEmail,
-    subject: "MoveBack Lifetime Activation Code",
+    subject: `MoveBack ${resolvedPlan} Activation Code`,
     text: [
       `Hello ${customerName},`,
       "",
-      "Your MoveBack Lifetime subscription payment is confirmed.",
+      `Your MoveBack ${resolvedPlan} subscription payment is confirmed.`,
       "",
+      `Plan Duration: ${resolvedPlan}`,
       `Activation Code: ${code}`,
       `Bound Device ID / IMEI: ${deviceId} (${deviceModel})`,
       "",
-      "Note: This code works ONLY on the device listed above for Lifetime access.",
-      "Open the MoveBack app on your phone, enter this Activation Code, and tap Activate Now.",
+      `Note: This code works ONLY on the device listed above. Your ${resolvedPlan} validity starts when you enter the code in the MoveBack app, and you will receive an email reminder before it expires.`,
+      "Open the MoveBack app on your phone, enter this Activation Code, and tap Activate Plan.",
+    ].join("\n"),
+  });
+
+  return { sent: true, reason: "" };
+}
+
+async function sendExpiryReminderEmail({
+  toEmail,
+  customerName,
+  deviceId,
+  deviceModel,
+  planName,
+  expiresAt,
+}) {
+  if (!isSmtpConfigured()) {
+    return { sent: false, reason: "SMTP credentials not configured on server." };
+  }
+  if (!toEmail || !isValidEmail(toEmail)) {
+    return { sent: false, reason: "Customer email address is missing or invalid." };
+  }
+
+  const msLeft = Math.max(0, expiresAt.getTime() - Date.now());
+  const daysLeft = Math.max(1, Math.ceil(msLeft / 86_400_000));
+  const expiryDateStr = expiresAt.toLocaleDateString("en-IN", {
+    day: "2-digit",
+    month: "short",
+    year: "numeric",
+  });
+  const resolvedPlan = planName || "3 Months";
+  const { transporter, from } = createSmtpTransporter();
+
+  await transporter.sendMail({
+    from,
+    to: toEmail,
+    subject: `Reminder: MoveBack ${resolvedPlan} Plan Expiring in ${daysLeft} Day(s)`,
+    text: [
+      `Hello ${customerName},`,
+      "",
+      `Your MoveBack (${resolvedPlan}) eye-protection subscription for device ${deviceId} (${deviceModel}) will expire in ${daysLeft} day(s) on ${expiryDateStr}.`,
+      "",
+      "When the plan expires, eye-distance monitoring will automatically deactivate on your phone.",
+      "To renew without interruption (3 Months, 7 Months, or 12 Months), open MoveBack -> tap Request Activation after your plan ends, or contact support with your Device ID.",
     ].join("\n"),
   });
 
@@ -222,7 +301,7 @@ async function sendActivationEmail({ toEmail, customerName, deviceId, deviceMode
 
 async function expireIfNeeded(doc) {
   if (doc && doc.status === "ACTIVE" && doc.expiresAt && doc.expiresAt.getTime() <= Date.now()) {
-    doc.status = "SUSPENDED";
+    doc.status = "EXPIRED";
     await doc.save();
   }
   return doc;
@@ -235,12 +314,64 @@ async function getPortalSettings() {
       key: "default",
       autoEmailOnPaid: false,
       autoApproveOnRequest: false,
+      defaultPlanMonths: 3,
+      reminderDaysBefore: 7,
     });
   }
   return doc;
 }
 
-async function issueCodeAndSendEmail(customer) {
+async function runSubscriptionLifecycleSweep() {
+  const now = Date.now();
+  const portalSettings = await getPortalSettings();
+  const reminderDays = Math.min(30, Math.max(1, Number(portalSettings.reminderDaysBefore || 7)));
+  const reminderWindowMs = reminderDays * 86_400_000;
+
+  // 1) Auto-deactivate expired ACTIVE plans
+  const activeDocs = await Customer.find({ status: "ACTIVE", expiresAt: { $ne: null } });
+  let expiredCount = 0;
+  let remindersSent = 0;
+  let reminderErrors = 0;
+
+  for (const doc of activeDocs) {
+    const expMs = doc.expiresAt.getTime();
+    if (expMs <= now) {
+      doc.status = "EXPIRED";
+      await doc.save();
+      expiredCount += 1;
+      continue;
+    }
+
+    // 2) Send pre-expiry reminder email once when within reminderDaysBefore window
+    if (!doc.reminderSentAt && expMs - now <= reminderWindowMs && isSmtpConfigured() && isValidEmail(doc.email)) {
+      try {
+        const res = await sendExpiryReminderEmail({
+          toEmail: doc.email,
+          customerName: doc.customerName,
+          deviceId: doc.deviceId,
+          deviceModel: doc.deviceModel,
+          planName: doc.planName || formatPlanName(doc.planMonths),
+          expiresAt: doc.expiresAt,
+        });
+        if (res.sent) {
+          doc.reminderSentAt = new Date();
+          await doc.save();
+          remindersSent += 1;
+        } else {
+          reminderErrors += 1;
+        }
+      } catch {
+        reminderErrors += 1;
+      }
+    }
+  }
+
+  return { expiredCount, remindersSent, reminderErrors, reminderDays };
+}
+
+async function issueCodeAndSendEmail(customer, requestedMonths) {
+  const months = normalizePlanMonths(requestedMonths ?? customer.planMonths ?? customer.planName);
+  const planName = formatPlanName(months);
   const code = generateDeviceActivationCode();
   customer.activationCodeHash = hashActivationCode(customer.deviceId, code);
   customer.activationCodeHint = `****-${code.slice(-4)}`;
@@ -248,9 +379,11 @@ async function issueCodeAndSendEmail(customer) {
   customer.codeGeneratedAt = new Date();
   customer.failedVerifyCount = 0;
   customer.verifyLockedUntil = null;
-  customer.planName = "Lifetime";
+  customer.planMonths = months;
+  customer.planName = planName;
   customer.expiresAt = null;
-  if (customer.status === "SUSPENDED") {
+  customer.reminderSentAt = null;
+  if (customer.status === "SUSPENDED" || customer.status === "EXPIRED") {
     customer.status = "PENDING";
   }
   await customer.save();
@@ -263,6 +396,7 @@ async function issueCodeAndSendEmail(customer) {
       deviceId: customer.deviceId,
       deviceModel: customer.deviceModel,
       code,
+      planName,
     });
   } catch (mailErr) {
     emailResult = { sent: false, reason: mailErr?.message || "Email send failed." };
@@ -286,7 +420,8 @@ function serializeCustomerForAdmin(doc) {
     deviceModel: doc.deviceModel || "Android Device",
     paymentStatus: doc.paymentStatus || "UNPAID",
     status: doc.status,
-    planName: doc.planName || "",
+    planMonths: normalizePlanMonths(doc.planMonths || doc.planName),
+    planName: doc.planName || formatPlanName(doc.planMonths),
     hasCode: Boolean(doc.activationCodeHash),
     activationCodeHint: doc.activationCodeHint || "",
     codeUsed: Boolean(doc.codeUsed),
@@ -294,6 +429,7 @@ function serializeCustomerForAdmin(doc) {
     requestedAt: doc.requestedAt,
     activatedAt: doc.activatedAt,
     expiresAt: doc.expiresAt,
+    reminderSentAt: doc.reminderSentAt,
     createdAt: doc.createdAt,
   };
 }
@@ -305,11 +441,14 @@ app.get("/api/health", (_req, res) => {
 
 app.post("/api/subscriptions/request", async (req, res) => {
   try {
+    const portalSettings = await getPortalSettings();
     const deviceId = cleanStr(req.body?.deviceId, 128).toUpperCase();
     const customerName = cleanStr(req.body?.customerName, 120);
     const email = cleanStr(req.body?.email, 160).toLowerCase();
     const phone = cleanStr(req.body?.phone, 32);
     const deviceModel = cleanStr(req.body?.deviceModel, 120) || "Android Device";
+    const planMonths = normalizePlanMonths(req.body?.planMonths, portalSettings.defaultPlanMonths || 3);
+    const planName = formatPlanName(planMonths);
 
     if (!deviceId || !customerName) {
       return res.status(400).json({ error: "Device ID and Customer Name are required." });
@@ -330,6 +469,8 @@ app.post("/api/subscriptions/request", async (req, res) => {
         deviceModel,
         paymentStatus: "UNPAID",
         status: "PENDING",
+        planMonths,
+        planName,
         requestedAt: new Date(),
       });
     } else {
@@ -338,33 +479,43 @@ app.post("/api/subscriptions/request", async (req, res) => {
       if (phone) customer.phone = phone;
       customer.deviceModel = deviceModel;
       if (customer.status !== "ACTIVE") {
+        if (customer.status === "EXPIRED") {
+          customer.paymentStatus = "UNPAID";
+          customer.activationCodeHash = "";
+          customer.activationCodeHint = "";
+          customer.codeUsed = false;
+          customer.expiresAt = null;
+          customer.reminderSentAt = null;
+        }
+        customer.planMonths = planMonths;
+        customer.planName = planName;
         customer.status = "PENDING";
         customer.requestedAt = new Date();
       }
       await customer.save();
     }
 
-    const portalSettings = await getPortalSettings();
     let autoMessage = "";
 
     if (portalSettings.autoApproveOnRequest && customer.status !== "ACTIVE" && customer.status !== "SUSPENDED") {
       customer.paymentStatus = "PAID";
-      const issued = await issueCodeAndSendEmail(customer);
+      const issued = await issueCodeAndSendEmail(customer, planMonths);
       autoMessage = issued.emailSent
-        ? `Auto-generated Lifetime code sent to ${customer.email}! Enter it below.`
-        : "Lifetime code generated! Contact admin if email wasn't received.";
+        ? `Auto-generated ${planName} code sent to ${customer.email}! Enter it below.`
+        : `${planName} code generated! Contact admin if email wasn't received.`;
     }
 
     return res.json({
       deviceId: customer.deviceId,
       customerName: customer.customerName,
       status: customer.status,
-      planName: customer.planName || "",
+      planMonths: normalizePlanMonths(customer.planMonths || customer.planName),
+      planName: customer.planName || formatPlanName(customer.planMonths),
       expiresAtMillis: customer.expiresAt ? customer.expiresAt.getTime() : 0,
       message:
         customer.status === "ACTIVE"
           ? "Device is already active."
-          : autoMessage || "Request sent! Once payment is confirmed, your single-device code will be emailed.",
+          : autoMessage || `Request sent for ${planName}! Once payment is confirmed, your activation code will be emailed.`,
     });
   } catch {
     return res.status(500).json({ error: "Failed to save activation request." });
@@ -416,22 +567,30 @@ app.post("/api/subscriptions/verify-code", async (req, res) => {
       return res.status(403).json({ error: "Subscription was suspended by admin." });
     }
 
+    const months = normalizePlanMonths(customer.planMonths || customer.planName);
+    const planName = formatPlanName(months);
+    const now = new Date();
+    const expiresAt = addMonths(now, months);
+
     customer.status = "ACTIVE";
-    customer.planName = "Lifetime";
+    customer.planMonths = months;
+    customer.planName = planName;
     customer.codeUsed = true;
     customer.failedVerifyCount = 0;
     customer.verifyLockedUntil = null;
-    if (!customer.activatedAt) customer.activatedAt = new Date();
-    customer.expiresAt = null; // Paid devices receive Lifetime access
+    customer.activatedAt = now;
+    customer.expiresAt = expiresAt;
+    customer.reminderSentAt = null;
     await customer.save();
 
     return res.json({
       deviceId: customer.deviceId,
       customerName: customer.customerName,
       status: customer.status,
+      planMonths: months,
       planName: customer.planName,
-      expiresAtMillis: 0,
-      message: "Lifetime subscription activated on this device!",
+      expiresAtMillis: expiresAt.getTime(),
+      message: `${planName} subscription activated on this device!`,
     });
   } catch {
     return res.status(500).json({ error: "Failed to verify activation code." });
@@ -447,14 +606,15 @@ app.get("/api/subscriptions/status", async (req, res) => {
 
     const customer = await Customer.findOne({ deviceId });
     if (!customer) {
-      return res.json({ status: "NONE", customerName: "", planName: "", expiresAtMillis: 0 });
+      return res.json({ status: "NONE", customerName: "", planMonths: 3, planName: "", expiresAtMillis: 0 });
     }
 
     await expireIfNeeded(customer);
     return res.json({
       status: customer.status,
       customerName: customer.customerName,
-      planName: customer.planName || "",
+      planMonths: normalizePlanMonths(customer.planMonths || customer.planName),
+      planName: customer.planName || formatPlanName(customer.planMonths),
       expiresAtMillis: customer.expiresAt ? customer.expiresAt.getTime() : 0,
     });
   } catch {
@@ -511,17 +671,18 @@ app.post("/api/admin/auth/login", async (req, res) => {
 // --- Protected Admin Portal Routes ---
 app.get("/api/admin/customers", requireAdminAuth, async (_req, res) => {
   try {
+    await runSubscriptionLifecycleSweep().catch(() => {});
     const [docs, portalSettings] = await Promise.all([
       Customer.find().sort({ updatedAt: -1 }),
       getPortalSettings(),
     ]);
-    await Promise.all(docs.map((d) => expireIfNeeded(d)));
 
     const stats = {
       total: docs.length,
       active: docs.filter((c) => c.status === "ACTIVE").length,
       pending: docs.filter((c) => c.status === "PENDING").length,
       paid: docs.filter((c) => c.paymentStatus === "PAID").length,
+      expired: docs.filter((c) => c.status === "EXPIRED").length,
       suspended: docs.filter((c) => c.status === "SUSPENDED").length,
     };
 
@@ -532,6 +693,8 @@ app.get("/api/admin/customers", requireAdminAuth, async (_req, res) => {
       settings: {
         autoEmailOnPaid: Boolean(portalSettings.autoEmailOnPaid),
         autoApproveOnRequest: Boolean(portalSettings.autoApproveOnRequest),
+        defaultPlanMonths: normalizePlanMonths(portalSettings.defaultPlanMonths, 3),
+        reminderDaysBefore: Math.min(30, Math.max(1, Number(portalSettings.reminderDaysBefore || 7))),
       },
       customers: docs.map(serializeCustomerForAdmin),
     });
@@ -549,15 +712,35 @@ app.put("/api/admin/settings", requireAdminAuth, async (req, res) => {
     if (typeof req.body?.autoApproveOnRequest === "boolean") {
       portalSettings.autoApproveOnRequest = req.body.autoApproveOnRequest;
     }
+    if (req.body?.defaultPlanMonths !== undefined) {
+      portalSettings.defaultPlanMonths = normalizePlanMonths(req.body.defaultPlanMonths, 3);
+    }
+    if (req.body?.reminderDaysBefore !== undefined) {
+      const days = Number(req.body.reminderDaysBefore);
+      if (Number.isFinite(days)) {
+        portalSettings.reminderDaysBefore = Math.min(30, Math.max(1, Math.round(days)));
+      }
+    }
     await portalSettings.save();
     return res.json({
       settings: {
         autoEmailOnPaid: Boolean(portalSettings.autoEmailOnPaid),
         autoApproveOnRequest: Boolean(portalSettings.autoApproveOnRequest),
+        defaultPlanMonths: normalizePlanMonths(portalSettings.defaultPlanMonths, 3),
+        reminderDaysBefore: Math.min(30, Math.max(1, Number(portalSettings.reminderDaysBefore || 7))),
       },
     });
   } catch {
     return res.status(500).json({ error: "Failed to save portal settings." });
+  }
+});
+
+app.post("/api/admin/subscriptions/check-reminders", requireAdminAuth, async (_req, res) => {
+  try {
+    const result = await runSubscriptionLifecycleSweep();
+    return res.json(result);
+  } catch {
+    return res.status(500).json({ error: "Failed to run expiry & reminder check." });
   }
 });
 
@@ -576,6 +759,7 @@ app.post("/api/admin/smtp/test", requireAdminAuth, async (req, res) => {
       deviceId: "TEST-DEVICE-0001",
       deviceModel: "SMTP Verification",
       code: "MB-TEST-1234",
+      planName: "3 Months",
     });
     if (!result.sent) {
       return res.status(502).json({ error: result.reason || "Test email failed." });
@@ -592,21 +776,23 @@ app.post("/api/admin/customers/:id/mark-paid", requireAdminAuth, async (req, res
     if (!mongoose.isValidObjectId(id)) {
       return res.status(400).json({ error: "Invalid customer ID." });
     }
+    const existing = await Customer.findById(id);
+    if (!existing) return res.status(404).json({ error: "Customer not found." });
+
     const paymentStatus = req.body?.paid === false ? "UNPAID" : "PAID";
-    const updated = await Customer.findByIdAndUpdate(
-      id,
-      { paymentStatus },
-      { new: true }
-    );
-    if (!updated) return res.status(404).json({ error: "Customer not found." });
+    const months = normalizePlanMonths(req.body?.planMonths ?? existing.planMonths ?? existing.planName);
+    existing.paymentStatus = paymentStatus;
+    existing.planMonths = months;
+    existing.planName = formatPlanName(months);
+    await existing.save();
 
     const portalSettings = await getPortalSettings();
     const shouldAutoIssue =
       paymentStatus === "PAID" &&
-      (req.body?.generateAndEmail === true || (portalSettings.autoEmailOnPaid && !updated.activationCodeHash));
+      (req.body?.generateAndEmail === true || (portalSettings.autoEmailOnPaid && !existing.activationCodeHash));
 
     if (shouldAutoIssue) {
-      const issued = await issueCodeAndSendEmail(updated);
+      const issued = await issueCodeAndSendEmail(existing, months);
       return res.json({
         customer: serializeCustomerForAdmin(issued.customer),
         activationCode: issued.activationCode,
@@ -615,7 +801,7 @@ app.post("/api/admin/customers/:id/mark-paid", requireAdminAuth, async (req, res
       });
     }
 
-    return res.json({ customer: serializeCustomerForAdmin(updated) });
+    return res.json({ customer: serializeCustomerForAdmin(existing) });
   } catch {
     return res.status(500).json({ error: "Failed to update payment status." });
   }
@@ -634,7 +820,7 @@ app.post("/api/admin/customers/:id/generate-code", requireAdminAuth, async (req,
       customer.paymentStatus = "PAID";
     }
     if (customer.paymentStatus !== "PAID") {
-      return res.status(400).json({ error: "Mark payment as PAID before generating a Lifetime activation code." });
+      return res.status(400).json({ error: "Mark payment as PAID before generating an activation code." });
     }
 
     const overrideEmail = cleanStr(req.body?.email, 160).toLowerCase();
@@ -645,7 +831,8 @@ app.post("/api/admin/customers/:id/generate-code", requireAdminAuth, async (req,
       customer.email = overrideEmail;
     }
 
-    const issued = await issueCodeAndSendEmail(customer);
+    const months = normalizePlanMonths(req.body?.planMonths ?? customer.planMonths ?? customer.planName);
+    const issued = await issueCodeAndSendEmail(customer, months);
     return res.json({
       customer: serializeCustomerForAdmin(issued.customer),
       activationCode: issued.activationCode,
@@ -665,18 +852,62 @@ app.post("/api/admin/customers/:id/activate", requireAdminAuth, async (req, res)
     }
     const customer = await Customer.findById(id);
     if (!customer) return res.status(404).json({ error: "Customer not found." });
+    if (req.body?.markPaid === true) {
+      customer.paymentStatus = "PAID";
+    }
     if (customer.paymentStatus !== "PAID") {
-      return res.status(400).json({ error: "Payment must be marked PAID before Lifetime activation." });
+      return res.status(400).json({ error: "Payment must be marked PAID before activating a plan." });
     }
 
+    const months = normalizePlanMonths(req.body?.planMonths ?? customer.planMonths ?? customer.planName);
+    const now = new Date();
+    const baseDate =
+      customer.status === "ACTIVE" && customer.expiresAt && customer.expiresAt.getTime() > now.getTime() && req.body?.extend === true
+        ? customer.expiresAt
+        : now;
+
     customer.status = "ACTIVE";
-    customer.planName = "Lifetime";
-    customer.activatedAt = new Date();
-    customer.expiresAt = null;
+    customer.planMonths = months;
+    customer.planName = formatPlanName(months);
+    if (!customer.activatedAt || baseDate === now) {
+      customer.activatedAt = now;
+    }
+    customer.expiresAt = addMonths(baseDate, months);
+    customer.reminderSentAt = null;
     await customer.save();
     return res.json({ customer: serializeCustomerForAdmin(customer) });
   } catch {
     return res.status(500).json({ error: "Failed to activate customer." });
+  }
+});
+
+app.post("/api/admin/customers/:id/send-reminder", requireAdminAuth, async (req, res) => {
+  try {
+    const id = cleanStr(req.params.id, 64);
+    if (!mongoose.isValidObjectId(id)) {
+      return res.status(400).json({ error: "Invalid customer ID." });
+    }
+    const customer = await Customer.findById(id);
+    if (!customer) return res.status(404).json({ error: "Customer not found." });
+    if (!customer.expiresAt) {
+      return res.status(400).json({ error: "Customer does not have an active expiry date yet." });
+    }
+    const result = await sendExpiryReminderEmail({
+      toEmail: customer.email,
+      customerName: customer.customerName,
+      deviceId: customer.deviceId,
+      deviceModel: customer.deviceModel,
+      planName: customer.planName || formatPlanName(customer.planMonths),
+      expiresAt: customer.expiresAt,
+    });
+    if (!result.sent) {
+      return res.status(502).json({ error: result.reason || "Failed to send reminder email." });
+    }
+    customer.reminderSentAt = new Date();
+    await customer.save();
+    return res.json({ customer: serializeCustomerForAdmin(customer), sentTo: customer.email });
+  } catch (err) {
+    return res.status(502).json({ error: err?.message || "Failed to send reminder email." });
   }
 });
 
@@ -1056,6 +1287,12 @@ if (fs.existsSync(path.join(distDir, "index.html"))) {
 mongoose
   .connect(MONGODB_URI)
   .then(() => {
+    setTimeout(() => {
+      runSubscriptionLifecycleSweep().catch(() => {});
+    }, 5_000);
+    setInterval(() => {
+      runSubscriptionLifecycleSweep().catch(() => {});
+    }, 30 * 60 * 1000);
     app.listen(PORT, "0.0.0.0", () => {
       console.log(`MoveBack Admin Server running on http://0.0.0.0:${PORT}`);
     });

@@ -59,10 +59,18 @@ export default function App() {
   const [password, setPassword] = useState("");
   const [authError, setAuthError] = useState("");
 
-  const [stats, setStats] = useState({ total: 0, active: 0, pending: 0, paid: 0, suspended: 0 });
+  const [stats, setStats] = useState({ total: 0, active: 0, pending: 0, paid: 0, expired: 0, suspended: 0 });
   const [customers, setCustomers] = useState([]);
-  const [portalSettings, setPortalSettings] = useState({ autoEmailOnPaid: false, autoApproveOnRequest: false });
+  const [portalSettings, setPortalSettings] = useState({
+    autoEmailOnPaid: false,
+    autoApproveOnRequest: false,
+    defaultPlanMonths: 3,
+    reminderDaysBefore: 7,
+  });
+  const [planDrafts, setPlanDrafts] = useState({});
   const [settingsSaving, setSettingsSaving] = useState(false);
+  const [sweepBusy, setSweepBusy] = useState(false);
+  const [sweepMsg, setSweepMsg] = useState("");
 
   // Admin APK upload/link/github state
   const [apkMode, setApkMode] = useState("github");
@@ -137,7 +145,7 @@ export default function App() {
       }
       const data = await parseApiResponse(res);
       if (!res.ok) throw new Error(data.error || "Failed to load customers");
-      setStats(data.stats || { total: 0, active: 0, pending: 0, paid: 0, suspended: 0 });
+      setStats(data.stats || { total: 0, active: 0, pending: 0, paid: 0, expired: 0, suspended: 0 });
       setCustomers(data.customers || []);
       setSmtpConfigured(Boolean(data.smtpConfigured));
       setSmtpUser(data.smtpUser || "");
@@ -366,18 +374,45 @@ export default function App() {
     }
   }
 
+  function getSelectedPlanMonths(customer) {
+    return Number(planDrafts[customer._id] || customer.planMonths || 3);
+  }
+
   function handleGenerateClick(customer, markPaidNow = false) {
     if (!customer.email && emailPromptId !== customer._id) {
       setEmailPromptId(customer._id);
       setEmailInput("");
       return;
     }
-    const payload = {};
+    const payload = { planMonths: getSelectedPlanMonths(customer) };
     if (markPaidNow) payload.markPaid = true;
     if (emailPromptId === customer._id && emailInput.trim()) {
       payload.email = emailInput.trim();
     }
     runAction(customer._id, "generate", "/generate-code", "POST", payload);
+  }
+
+  async function runLifecycleSweepNow() {
+    setError("");
+    setSweepMsg("");
+    setSweepBusy(true);
+    try {
+      const res = await fetch("/api/admin/subscriptions/check-reminders", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await parseApiResponse(res);
+      if (!res.ok) throw new Error(data.error || "Check failed");
+      setSweepMsg(
+        `Check complete: ${data.expiredCount || 0} expired plan(s) deactivated, ${data.remindersSent || 0} pre-expiry email(s) sent` +
+          (data.reminderErrors ? ` (${data.reminderErrors} failed — check SMTP)` : ".")
+      );
+      await loadCustomers(token);
+    } catch (e) {
+      setError(e.message || "Failed to check expiry & reminders.");
+    } finally {
+      setSweepBusy(false);
+    }
   }
 
   async function sendTestSmtpEmail() {
@@ -550,10 +585,10 @@ export default function App() {
 
           <div style={styles.card}>
             <div style={{ fontWeight: 700, fontSize: 15, color: "#006b76", marginBottom: 4 }}>
-              Daily Schedule &amp; Lifetime License
+              Daily Schedule &amp; 3 / 7 / 12 Month Plans
             </div>
             <div style={{ fontSize: 13, color: "#475569", lineHeight: 1.5 }}>
-              Schedule automatic eye-protection hours daily, and activate easily with a single-device Lifetime activation code sent to your email.
+              Schedule daily protection hours and choose flexible 3-month, 7-month, or 12-month plans with email reminders before expiry.
             </div>
           </div>
         </div>
@@ -563,8 +598,8 @@ export default function App() {
           <h2 style={{ margin: "0 0 10px", fontSize: 18 }}>How to Install &amp; Activate MoveBack</h2>
           <div style={{ display: "grid", gap: 8, fontSize: 14, color: "#334155", lineHeight: 1.5 }}>
             <div><strong>Step 1:</strong> Tap <strong>Download MoveBack APK</strong> above and install it on your Android phone (allow <em>Install unknown apps</em> when prompted).</div>
-            <div><strong>Step 2:</strong> Open MoveBack, enter your Name &amp; Email, and tap <strong>Request Activation</strong>.</div>
-            <div><strong>Step 3:</strong> After payment confirmation, enter the single-device <strong>Lifetime Code</strong> (e.g. <code>MB-XXXX-XXXX</code>) sent to your email to unlock full protection!</div>
+            <div><strong>Step 2:</strong> Open MoveBack, pick your plan (<strong>3 Months</strong>, <strong>7 Months</strong>, or <strong>12 Months</strong>), enter Name &amp; Email, and tap <strong>Request Activation</strong>.</div>
+            <div><strong>Step 3:</strong> After payment confirmation, enter the single-device <strong>Activation Code</strong> (e.g. <code>MB-XXXX-XXXX</code>) sent to your email!</div>
           </div>
         </div>
       </div>
@@ -595,8 +630,8 @@ export default function App() {
             </h2>
             <p style={{ color: "#475569", fontSize: 14 }}>
               {needsBootstrap
-                ? "Create your first admin password (min 6 chars) to upload APKs and manage paid Lifetime activations."
-                : "Sign in to upload APK releases, verify payments, generate single-device codes, and email customers."}
+                ? "Create your first admin password (min 6 chars) to upload APKs and manage paid 3/7/12 month subscriptions."
+                : "Sign in to upload APK releases, assign 3/7/12 month plans after payment, generate codes, and send expiry reminders."}
             </p>
             <form onSubmit={handleAuthSubmit} style={{ display: "grid", gap: 12 }}>
               <input
@@ -652,7 +687,7 @@ export default function App() {
 
       <div style={styles.header}>
         <div>
-          <h1 style={{ margin: 0, fontSize: 22 }}>MoveBack Lifetime Admin</h1>
+          <h1 style={{ margin: 0, fontSize: 22 }}>MoveBack Subscription Admin</h1>
           <div style={{ color: "#475569", fontSize: 13, marginTop: 2 }}>
             Gmail SMTP (App Password):{" "}
             <strong style={{ color: smtpConfigured ? "#15803d" : "#b45309" }}>
@@ -661,6 +696,15 @@ export default function App() {
           </div>
         </div>
         <div className="mb-header-actions" style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <button
+            onClick={runLifecycleSweepNow}
+            disabled={sweepBusy || isRefreshing}
+            className="mb-btn"
+            style={styles.primaryBtn}
+          >
+            {sweepBusy && <Spinner />}
+            {sweepBusy ? "Checking..." : "Check Expiry & Send Reminders"}
+          </button>
           {smtpConfigured && (
             <button
               onClick={sendTestSmtpEmail}
@@ -710,6 +754,12 @@ export default function App() {
       {smtpTestMsg && (
         <div style={{ ...styles.card, color: "#15803d", background: "#f0fdf4", border: "1px solid #86efac", marginBottom: 14 }}>
           {smtpTestMsg}
+        </div>
+      )}
+
+      {sweepMsg && (
+        <div style={{ ...styles.card, color: "#006b76", background: "#f0fdfa", border: "1px solid #5eead4", marginBottom: 14 }}>
+          {sweepMsg}
         </div>
       )}
 
@@ -911,7 +961,7 @@ export default function App() {
       {/* Auto Generate & Email Mode Settings */}
       <div style={{ ...styles.card, marginBottom: 16 }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10, gap: 8 }}>
-          <strong style={{ fontSize: 15 }}>Automation Settings (Code &amp; Email)</strong>
+          <strong style={{ fontSize: 15 }}>Automation Settings (Plans, Code &amp; Pre-Expiry Emails)</strong>
           {settingsSaving && (
             <span style={{ fontSize: 12, color: "#006b76", display: "inline-flex", alignItems: "center", gap: 6 }}>
               <Spinner /> Saving...
@@ -941,7 +991,7 @@ export default function App() {
             <div>
               <div style={{ fontWeight: 700, fontSize: 13 }}>Auto Gen &amp; Email on Mark Paid</div>
               <div style={{ fontSize: 12, color: "#475569", marginTop: 2 }}>
-                Mark Paid click karte hi 1 step me code generate aur email send ho jayega.
+                Mark Paid click karte hi selected plan (3/7/12M) ka code generate aur email send ho jayega.
               </div>
             </div>
           </label>
@@ -972,12 +1022,73 @@ export default function App() {
               </div>
             </div>
           </label>
+
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              gap: 10,
+              padding: 12,
+              borderRadius: 10,
+              background: "#f8fafc",
+              border: "1px solid #e2e8f0",
+            }}
+          >
+            <div>
+              <div style={{ fontWeight: 700, fontSize: 13 }}>Default Plan Duration</div>
+              <div style={{ fontSize: 12, color: "#475569", marginTop: 2 }}>
+                Fallback if app does not specify a plan
+              </div>
+            </div>
+            <select
+              value={portalSettings.defaultPlanMonths || 3}
+              disabled={settingsSaving}
+              onChange={(e) => updatePortalSetting({ defaultPlanMonths: Number(e.target.value) })}
+              style={{ ...styles.input, width: 130, minHeight: 38, padding: "6px 10px" }}
+            >
+              <option value={3}>3 Months</option>
+              <option value={7}>7 Months</option>
+              <option value={12}>12 Months</option>
+            </select>
+          </div>
+
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              gap: 10,
+              padding: 12,
+              borderRadius: 10,
+              background: "#f8fafc",
+              border: "1px solid #e2e8f0",
+            }}
+          >
+            <div>
+              <div style={{ fontWeight: 700, fontSize: 13 }}>Pre-Expiry Email Reminder</div>
+              <div style={{ fontSize: 12, color: "#475569", marginTop: 2 }}>
+                Automatically email customer before plan ends
+              </div>
+            </div>
+            <select
+              value={portalSettings.reminderDaysBefore || 7}
+              disabled={settingsSaving}
+              onChange={(e) => updatePortalSetting({ reminderDaysBefore: Number(e.target.value) })}
+              style={{ ...styles.input, width: 145, minHeight: 38, padding: "6px 10px" }}
+            >
+              <option value={3}>3 days before</option>
+              <option value={5}>5 days before</option>
+              <option value={7}>7 days before</option>
+              <option value={15}>15 days before</option>
+            </select>
+          </div>
         </div>
       </div>
 
       <div className="mb-stats-grid">
         <div style={styles.card}>
-          <div style={{ fontSize: 12, color: "#475569" }}>Active Lifetime</div>
+          <div style={{ fontSize: 12, color: "#475569" }}>Active Plans</div>
           <div style={{ ...styles.statValue, color: "#15803d" }}>{stats.active}</div>
         </div>
         <div style={styles.card}>
@@ -987,6 +1098,10 @@ export default function App() {
         <div style={styles.card}>
           <div style={{ fontSize: 12, color: "#475569" }}>Pending Requests</div>
           <div style={{ ...styles.statValue, color: "#b45309" }}>{stats.pending}</div>
+        </div>
+        <div style={styles.card}>
+          <div style={{ fontSize: 12, color: "#475569" }}>Expired Plans</div>
+          <div style={{ ...styles.statValue, color: "#b91c1c" }}>{stats.expired || 0}</div>
         </div>
         <div style={styles.card}>
           <div style={{ fontSize: 12, color: "#475569" }}>Total Devices</div>
@@ -1041,7 +1156,7 @@ export default function App() {
       <div style={{ ...styles.card, marginBottom: 16 }}>
         <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center", justifyContent: "space-between" }}>
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-            {["ALL", "PENDING", "PAID", "ACTIVE", "SUSPENDED"].map((tab) => (
+            {["ALL", "PENDING", "PAID", "ACTIVE", "EXPIRED", "SUSPENDED"].map((tab) => (
               <button
                 key={tab}
                 onClick={() => setFilter(tab)}
@@ -1082,7 +1197,12 @@ export default function App() {
             const isPaidBusy = busyAction === `${c._id}:paid`;
             const isGenBusy = busyAction === `${c._id}:generate`;
             const isStatusBusy = busyAction === `${c._id}:status`;
+            const isRemindBusy = busyAction === `${c._id}:remind`;
             const isDeleteBusy = busyAction === `${c._id}:delete`;
+            const selectedMonths = getSelectedPlanMonths(c);
+            const expMs = c.expiresAt ? new Date(c.expiresAt).getTime() : 0;
+            const daysLeft = expMs > 0 ? Math.ceil((expMs - Date.now()) / 86_400_000) : null;
+            const isExpiringSoon = c.status === "ACTIVE" && daysLeft !== null && daysLeft <= (portalSettings.reminderDaysBefore || 7);
 
             return (
               <div key={c._id} style={styles.card}>
@@ -1092,8 +1212,16 @@ export default function App() {
                       <strong style={{ fontSize: 16 }}>{c.customerName}</strong>
                       <span
                         style={styles.badge(
-                          c.status === "ACTIVE" ? "#dcfce7" : c.status === "PENDING" ? "#fef3c7" : "#fee2e2",
-                          c.status === "ACTIVE" ? "#166534" : c.status === "PENDING" ? "#92400e" : "#991b1b"
+                          c.status === "ACTIVE"
+                            ? "#dcfce7"
+                            : c.status === "PENDING"
+                              ? "#fef3c7"
+                              : "#fee2e2",
+                          c.status === "ACTIVE"
+                            ? "#166534"
+                            : c.status === "PENDING"
+                              ? "#92400e"
+                              : "#991b1b"
                         )}
                       >
                         {c.status}
@@ -1104,8 +1232,33 @@ export default function App() {
                           isPaid ? "#1e40af" : "#475569"
                         )}
                       >
-                        {isPaid ? "PAID • LIFETIME" : "UNPAID"}
+                        {isPaid ? `PAID • ${String(c.planName || `${selectedMonths} Months`).toUpperCase()}` : `UNPAID • ${String(c.planName || `${selectedMonths} Months`).toUpperCase()}`}
                       </span>
+                      {c.expiresAt && (
+                        <span
+                          style={styles.badge(
+                            c.status === "EXPIRED" || (daysLeft !== null && daysLeft <= 0)
+                              ? "#fee2e2"
+                              : isExpiringSoon
+                                ? "#fef3c7"
+                                : "#ecfeff",
+                            c.status === "EXPIRED" || (daysLeft !== null && daysLeft <= 0)
+                              ? "#991b1b"
+                              : isExpiringSoon
+                                ? "#92400e"
+                                : "#0e7490"
+                          )}
+                        >
+                          {c.status === "EXPIRED" || (daysLeft !== null && daysLeft <= 0)
+                            ? `Expired ${new Date(c.expiresAt).toLocaleDateString()}`
+                            : `Expires ${new Date(c.expiresAt).toLocaleDateString()} (${daysLeft}d left)`}
+                        </span>
+                      )}
+                      {c.reminderSentAt && (
+                        <span style={styles.badge("#f0fdf4", "#15803d")}>
+                          Reminder Emailed {new Date(c.reminderSentAt).toLocaleDateString()}
+                        </span>
+                      )}
                       {c.hasCode && (
                         <span style={{ fontFamily: "monospace", fontSize: 12, color: "#006b76" }}>
                           Code {c.activationCodeHint} ({c.codeUsed ? "Used" : "Pending entry"})
@@ -1157,10 +1310,29 @@ export default function App() {
                   </div>
 
                   <div className="mb-actions">
+                    <select
+                      aria-label="Subscription plan duration"
+                      value={selectedMonths}
+                      disabled={rowBusy}
+                      onChange={(e) =>
+                        setPlanDrafts((prev) => ({ ...prev, [c._id]: Number(e.target.value) }))
+                      }
+                      style={{ ...styles.input, width: 128, minHeight: 40, padding: "6px 10px" }}
+                    >
+                      <option value={3}>3 Months</option>
+                      <option value={7}>7 Months</option>
+                      <option value={12}>12 Months</option>
+                    </select>
+
                     <button
                       type="button"
                       disabled={rowBusy}
-                      onClick={() => runAction(c._id, "paid", "/mark-paid", "POST", { paid: !isPaid })}
+                      onClick={() =>
+                        runAction(c._id, "paid", "/mark-paid", "POST", {
+                          paid: !isPaid,
+                          planMonths: selectedMonths,
+                        })
+                      }
                       className="mb-btn"
                       style={isPaid ? styles.secondaryBtn : styles.paidBtn}
                     >
@@ -1180,8 +1352,8 @@ export default function App() {
                         {isGenBusy
                           ? "Sending Code..."
                           : c.hasCode
-                            ? "Regenerate & Email Code"
-                            : "Generate & Email Code"}
+                            ? `Regenerate ${selectedMonths}M Code`
+                            : `Email ${selectedMonths}M Code`}
                       </button>
                     ) : (
                       <button
@@ -1192,32 +1364,66 @@ export default function App() {
                         style={styles.primaryBtn}
                       >
                         {isGenBusy && <Spinner />}
-                        {isGenBusy ? "Sending Code..." : "Paid & Email Code"}
+                        {isGenBusy ? "Sending Code..." : `Paid (${selectedMonths}M) & Email`}
                       </button>
                     )}
 
                     {c.status === "ACTIVE" ? (
-                      <button
-                        type="button"
-                        disabled={rowBusy}
-                        onClick={() => runAction(c._id, "status", "/deactivate", "POST")}
-                        className="mb-btn"
-                        style={styles.secondaryBtn}
-                      >
-                        {isStatusBusy && <Spinner />}
-                        {isStatusBusy ? "Suspending..." : "Suspend"}
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          disabled={rowBusy}
+                          onClick={() =>
+                            runAction(c._id, "status", "/activate", "POST", {
+                              markPaid: true,
+                              planMonths: selectedMonths,
+                              extend: true,
+                            })
+                          }
+                          className="mb-btn"
+                          style={styles.secondaryBtn}
+                        >
+                          {isStatusBusy && <Spinner />}
+                          {isStatusBusy ? "Extending..." : `+${selectedMonths}M Extend`}
+                        </button>
+                        {c.expiresAt && c.email && (
+                          <button
+                            type="button"
+                            disabled={rowBusy}
+                            onClick={() => runAction(c._id, "remind", "/send-reminder", "POST")}
+                            className="mb-btn"
+                            style={styles.secondaryBtn}
+                          >
+                            {isRemindBusy && <Spinner />}
+                            {isRemindBusy ? "Sending..." : "Email Reminder"}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={rowBusy}
+                          onClick={() => runAction(c._id, "status", "/deactivate", "POST")}
+                          className="mb-btn"
+                          style={styles.secondaryBtn}
+                        >
+                          {isStatusBusy && <Spinner />}
+                          {isStatusBusy ? "Suspending..." : "Suspend"}
+                        </button>
+                      </>
                     ) : (
                       isPaid && (
                         <button
                           type="button"
                           disabled={rowBusy}
-                          onClick={() => runAction(c._id, "status", "/activate", "POST")}
+                          onClick={() =>
+                            runAction(c._id, "status", "/activate", "POST", {
+                              planMonths: selectedMonths,
+                            })
+                          }
                           className="mb-btn"
                           style={styles.secondaryBtn}
                         >
                           {isStatusBusy && <Spinner />}
-                          {isStatusBusy ? "Activating..." : "Direct Activate"}
+                          {isStatusBusy ? "Activating..." : `Activate ${selectedMonths}M`}
                         </button>
                       )
                     )}
