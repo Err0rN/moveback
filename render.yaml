@@ -1,22 +1,15 @@
 services:
   - type: web
-    name: moveback-admin-portal
+    name: moveback-admin
     runtime: node
     plan: free
     buildCommand: npm install && npm run build
     startCommand: npm start
+    autoDeployTrigger: commit
     envVars:
       - key: MONGODB_URI
         sync: false
       - key: ADMIN_PASSWORD
         sync: false
-      - key: SMTP_HOST
-        value: smtp.gmail.com
-      - key: SMTP_PORT
-        value: "465"
-      - key: SMTP_USER
-        sync: false
-      - key: SMTP_PASS
-        sync: false
-      - key: SMTP_FROM
-        sync: false
+      - key: ADMIN_TOKEN_SECRET
+        generateValue: true
